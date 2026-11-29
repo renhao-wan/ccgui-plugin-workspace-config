@@ -718,10 +718,16 @@ fs.writeFileSync(localPath, JSON.stringify({
   // 操作后的提示必须有不透明底色：半透明会叠在下面的列表文字上，读不清。
   const toastRule = (capturedCss.match(/\.wc-toast-line\s*\{[^}]*\}/) || [""])[0];
   assert.ok(toastRule, "样式里找不到 .wc-toast-line");
-  assert.match(toastRule, /background:\s*var\(--color-background-primary-default/,
-    "Toast 必须用宿主主题色做实底，不能是半透明");
+  assert.match(toastRule, /background:\s*#ffffff/, "Toast 必须是中性不透明实底");
+  // 兜底色不能来自宿主 token：`var(--color-background-primary-default, #232326)`
+  // 的兜底是深色，浅色主题下就是一块黑底。深色主题由 toast-style 的
+  // darkSurface 显式给（三路覆盖），不靠宿主。
+  assert.equal(/--color-background/.test(toastRule), false,
+    "Toast 底色不能依赖宿主 token——它的兜底值是深色，浅色主题下会变成黑块");
   assert.equal(toastRule.includes("rgba(127,127,127,.16)"), false,
     "Toast 不能再用半透明灰底");
+  assert.match(capturedCss, /\.dark \.wc-toast-line, html\.dark \.wc-toast-line \{ background: #17191c/,
+    "深色主题下提示条要换成深色底，否则是一块白板");
 
   // 右侧面板：跟随 workspacePath，应当渲染出当前工作区的三类资源。
   const Panel = registered.panel.component;
@@ -918,13 +924,19 @@ fs.writeFileSync(localPath, JSON.stringify({
   {
     const skillRow = byClassAll(detailAfter, "wc-row").find((n) => textOf(n).includes("project-skill"));
     assert.ok(skillRow, "技能列表缺少 project-skill");
-    const btns = byClassAll(skillRow, "wc-btn");
+    const btns = byClassAll(skillRow, "wc-seg-item");
     assert.equal(btns.length, 5, "技能应当有五档（跟随 + 四态）");
     assert.match(textOf(skillRow), /仅名称/);
     const onBtn = btns.find((b) => textOf(b) === "仅名称");
-    assert.ok(onBtn.props.className.includes("wc-on"), "name-only 应处于选中态");
+    assert.ok(onBtn.props.className.includes("is-on"), "name-only 应处于选中态");
     const enableBtn = btns.find((b) => textOf(b) === "启用");
-    assert.ok(!enableBtn.props.className.includes("wc-on"), "name-only 不该被显示成启用");
+    assert.ok(!enableBtn.props.className.includes("is-on"), "name-only 不该被显示成启用");
+    // 可访问性：这五档原来靠 .wc-btn + .wc-on 表达，只有 aria-pressed、
+    // 所在容器没有 role=group（技能那处连 aria-label 都没有）。
+    const box = byClassAll(skillRow, "wc-seg")[0];
+    assert.equal(box.props.role, "group", "分段控件要有 role=group");
+    assert.ok(box.props["aria-label"], "组名不能留空");
+    assert.equal(onBtn.props["aria-pressed"], "true", "选中项要报 aria-pressed=true");
     const dot = byClassAll(skillRow, "wc-dot")[0];
     assert.ok(dot.props.title.includes("仅名称"), "圆点说明应反映 name-only");
     // 真实渲染一遍：目录名与技能名不一致时，meta 里要能看到目录名。
@@ -1157,7 +1169,7 @@ fs.writeFileSync(localPath, JSON.stringify({
   assert.ok(findBtn("仅正文"), "记忆页缺少「仅正文」模式");
   assert.ok(byClassAll(centerTree, "wc-mem-list").length > 0, "默认分栏应显示文件列表");
   assert.ok(byClassAll(centerTree, "wc-mem-md").length > 0, "默认分栏应显示正文");
-  assert.match(String(findBtn("分栏").props.className), /wc-on/, "默认高亮的应是分栏");
+  assert.match(String(findBtn("分栏").props.className), /is-on/, "默认高亮的应是分栏");
 
   findBtn("仅列表").props.onClick();
   centerTree = R.renderKeep(Center, {});

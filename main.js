@@ -836,15 +836,13 @@ function useFeedbackForm(R, opts) {
     };
     const join = (a, b) => (a && b ? a + " " + b : a || b || "");
 
-    const head =
-      s.variant === "section"
-        ? h(
-            "div",
-            { className: prefix + "-section-label" },
-            h("h2", null, "反馈"),
-            h("p", null, "遇到问题或想提建议，两种方式任选其一。"),
-          )
-        : null;
+    // variant 决定外壳，三选一：
+    //   "section" —— 自带标题 + 说明 + 外框卡片（默认）。六个插件的反馈区
+    //               曾有「有标题有卡片 / 只有标题 / 两者都没有」三种形态，
+    //               用户看到的就是「有些外面有反馈字样和外框，有些没有」。
+    //   "bare"    —— 只出控件，外壳由调用方给（力扣套在自己的 settingSection 里）。
+    //   不写      —— 同 "bare"，保留旧行为。
+    const withShell = s.variant !== "bare";
 
     const body = [
       h("textarea", {
@@ -932,12 +930,35 @@ function useFeedbackForm(R, opts) {
       ),
     ].filter(Boolean);
 
-    if (s.variant === "section") {
+    if (withShell) {
+      // 类名统一走 `prefix-feedback-*`：外壳也是共用视觉层的一部分，
+      // 不能再让各插件用 `xx-section` 自己拼一套（wc 的 .wc-section-panel
+      // 就是这么来的——类名写了、CSS 从没写，于是没有外框）。
+      //
+      // 外面这层 wrap 只做一件事：声明容器。反馈区的折叠断点是
+      // `@container (max-width: 720px)`，而容器查询只对**容器内部的后代**生效——
+      // sp / wc / cli 的页面根元素没有 container-type，它们的反馈区就永远
+      // 不会折叠（截图里能看到前三格已经单列、后三格还是双列）。
+      // 把容器就近放，六个插件折叠的时机就一致了，也不去动插件全局布局
+      // （给页面根加 container-type 会改掉 fixed 定位的包含块）。
       return h(
-        "section",
-        { className: prefix + "-section" },
-        head,
-        h("div", { className: prefix + "-section-panel" }, body),
+        "div",
+        { className: prefix + "-feedback-wrap" },
+        h(
+          "section",
+          { className: prefix + "-feedback-section" + (c.section ? " " + c.section : "") },
+          h(
+            "div",
+            { className: prefix + "-feedback-label" },
+            h("h2", null, s.title || "反馈"),
+            h("p", null, s.description || "遇到问题或想提建议，两种方式任选其一。"),
+          ),
+          h(
+            "div",
+            { className: prefix + "-feedback-panel" + (c.panel ? " " + c.panel : "") },
+            body,
+          ),
+        ),
       );
     }
     return h("div", { className: prefix + "-feedback" }, body);
@@ -958,6 +979,561 @@ function useFeedbackForm(R, opts) {
     sendLabel,
     render,
   };
+}
+
+// ---- ccgui-plugin-shared/feedback-style.mjs ----
+/**
+ * 反馈区的**视觉层**——与 feedback-ui 的行为层配对，六个插件共用。
+ *
+ * 为什么必须有这一份：
+ * feedback-ui 只统一了「结构和行为」，样式一直由各插件手抄。结果是同一个
+ * 反馈区在六个插件里有六套外观：按钮高度 26 / 30 / 32 / 34 / 36px，
+ * hover 有的有有的没有，输入框圆角 6 / 7 / 9px。用户抽查三个插件就能看出
+ * 「不是一套东西」，而这恰恰是设置页最后一眼看到的地方。
+ *
+ * 更糟的是 cli-install-audit：它整套 UI 用内联 style，而**内联 style 写不出
+ * `:hover` / `:focus`**，所以那个插件的反馈按钮移上去毫无反应——交互也不一样。
+ *
+ * 和 Dropdown 那次是同一个病：五份手抄 → 抽进共用包。这里也照做，
+ * 只不过抽的是 CSS 文本而不是组件：各插件的 token 命名不同（--gt-* / --wl-*
+ * / --lc-*），色值继续由调用方通过 vars 传进来，结构、尺寸、交互一律由本库定。
+ *
+ * ## 统一的基准（从每日热点的参照实现取值）
+ *
+ * | 项 | 值 | 说明 |
+ * |---|---|---|
+ * | 控件高 | 32px | 原来 26/30/32/34/36 五种，取中位数；wc 正好是这个 |
+ * | 圆角 | 7px | 与各插件的按钮/输入框一致 |
+ * | 字号 | 13px | 12px 在高分屏上偏小，13px 是三个插件的既有值 |
+ * | 输入框最小高 | 96px | 五行正文的舒适高度 |
+ * | 焦点环 | `outline: 2px` 内缩 1px | 与各插件既有写法一致 |
+ *
+ * ## 为什么 vars 一律带中性兜底
+ *
+ * 早先有插件写 `var(--color-background-primary-default, #232326)`，兜底是
+ * **深色**，浅色主题下就成一块黑底。这里所有色值都由调用方传入；
+ * 传空则退到 `currentColor` / `rgba(127,127,127,...)` 这类**与主题无关**的中性值，
+ * 在深浅两色下都不会突兀。
+ */
+
+/** 反馈区产出的类名后缀。行为层加类名、校验层查 CSS，都以这一份为准。 */
+const FEEDBACK_CLASS_SUFFIXES = Object.freeze([
+  // 外壳：标题 + 说明 + 卡片。各插件曾有三种形态（有标题有卡片 / 有标题无卡片 /
+  // 两者都没有），用户看到的就是「有些外面有反馈字样和外框，有些没有」。
+  "section",
+  "label",
+  "panel",
+  // 只有外壳才有的容器层：给 @container 提供就近的包含块（理由见 feedbackCss）。
+  "wrap",
+  "text",
+  "row",
+  "count",
+  "quota",
+  "quota-retry",
+  "actions",
+  "issue",
+  "send",
+  "sent",
+  "status",
+]);
+
+/**
+ * 深色主题下的卡片底色覆盖。
+ *
+ * 三路适配与开发指南 §5.8 一致：`.dark` 由宿主切换类名、
+ * `html.dark` 兼容类名挂在 <html> 上的情况、`prefers-color-scheme`
+ * 覆盖系统级深色但宿主没有显式类名的情况。
+ *
+ * 只覆盖卡片底色，不覆盖别处——"跟随宿主"的插件其余部分仍用宿主的色，
+ * 这里只把它缺的那一层补上。
+ */
+function cardDarkRule(v, selector) {
+  return `/* 深色主题：卡片底色单独给一个值，否则透明页面上会露出一块白板。 */
+.dark ${selector}, html.dark ${selector} { background: ${v.cardDark}; }
+@media (prefers-color-scheme: dark) {
+  ${selector} { background: ${v.cardDark}; }
+}`;
+}
+
+/** 中性兜底值：不依赖主题，深浅两色下都成立。 */
+function neutralVars() {
+  return {
+    border: "rgba(127,127,127,.3)",
+    surface: "transparent",
+    // card 是外壳卡片的底色。与 surface 分开：输入框常要和卡片同底（透明），
+    // 但卡片本身必须有底色，否则外框里透出页面底色，看起来像没有外框。
+    card: "#ffffff",
+    raised: "rgba(127,127,127,.08)",
+    text: "inherit",
+    muted: "rgba(127,127,127,.85)",
+    accent: "#4c8dff",
+    ok: "#37b24d",
+    bad: "#e03131",
+    radius: "7px",
+    // 分节几何。默认值与 settingsCss() 的骨架**必须一致**——反馈区外壳就是
+    // 设置页分节的复制品，两者数值一分叉就会出现「反馈卡片比上下几节宽/窄」。
+    // 这组默认值在 test 里有交叉校验，改一处不改另一处会红。
+    labelWidth: "260px",
+    sectionPadding: "26px 0",
+    sectionGap: "32px",
+    panelGap: "18px",
+    panelPadding: "18px",
+    cardRadius: "12px",
+    // 折叠成单列的宽度阈值。与设置页其余分节保持一致；
+    // 各插件若自己的分节用别的值（wl 是 760），可以传自己的。
+    breakpoint: "720px",
+  };
+}
+
+/**
+ * 生成一整套反馈区 CSS。
+ *
+ * @param {string} prefix 类名前缀，与 `form.render(h, { prefix })` 保持一致
+ * @param {object} [vars] 各插件把自己的 token 映射进来；缺省走中性值
+ * @param {string} [vars.border] 边框色
+ * @param {string} [vars.surface] 控件底色（输入框、次要按钮）
+ * @param {string} [vars.card] 外壳卡片底色。和 surface 分开：输入框常与卡片同底，
+ *   但卡片自己必须有底色，否则外框里透出页面底色，看着就像没有外框。
+ * @param {string} [vars.raised] hover 底色
+ * @param {string} [vars.text] 正文色
+ * @param {string} [vars.muted] 次要文字色
+ * @param {string} [vars.accent] 强调色（焦点环、重试链接）
+ * @param {string} [vars.ok] 成功色
+ * @param {string} [vars.bad] 失败色
+ * @param {string} [vars.radius] 圆角
+ * @param {string} [vars.scope] 选择器前缀，如 `.gt-settings `；默认空
+ * @param {string} [vars.labelWidth] 左侧标签栏宽度，默认 `260px`
+ * @param {string} [vars.sectionPadding] 分节上下内边距，默认 `26px 0`
+ * @param {string} [vars.sectionGap] 左右两栏间距，默认 `32px`
+ * @param {string} [vars.panelGap] 卡片内元素间距，默认 `18px`
+ * @param {string} [vars.panelPadding] 卡片内边距，默认 `18px`
+ * @param {string} [vars.cardRadius] 卡片圆角，默认 `12px`
+ * @param {string} [vars.cardDark] 深色主题下的卡片底色。给了它就会额外产出
+ *   `.dark` / `html.dark` 两条覆盖规则（与开发指南 §5.8 的三路适配一致）。
+ *   给"跟随宿主"的插件用：它们整页是透明的，卡片必须自己深浅各给一个值，
+ *   否则深色宿主下会变成一块白板。
+ * @param {string} [vars.breakpoint] 折成单列的宽度阈值，默认 `720px`
+ * @returns {string} 可直接拼进注入 CSS 的文本
+ */
+function feedbackCss(prefix, vars) {
+  const v = Object.assign(neutralVars(), vars || {});
+  // 作用域可选：leetcode 这类整页样式会写 `.lc-settings .lc-feedback-text`
+  // 避免影响同页其它区域；cli 这种全局注入则不需要。
+  const s = prefix + "-feedback";
+  const scope = v.scope ? v.scope.trim() + " " : "";
+  const c = (name) => scope + "." + s + "-" + name;
+  // 外壳：`.xx-feedback-section` 是网格容器，label 在左、panel 在右。
+  // 这两个不挂 scope —— 它们本身就是分节容器，再嵌一层没有意义。
+  const sc = "." + s + "-section";
+
+  return `
+/* ---------- 反馈区外壳 ----------
+ * 与设置页其余分节同一套：260px 左标签、右侧卡片、顶部 1px 分隔线。
+ * 这套结构原来是各插件手写的（gt/wl/lc 有，wc/sp/cli 没有），
+ * 结果同一个「反馈」区块在不同插件里有的带标题和外框、有的一整片裸的。 */
+${c("wrap")} { container-type: inline-size; }
+${sc} {
+  display: grid; grid-template-columns: ${v.labelWidth} minmax(0, 1fr); gap: ${v.sectionGap};
+  padding: ${v.sectionPadding}; margin: 0; border-top: 1px solid ${v.border};
+}
+/* 与设置页其余分节同一条豁免：分节排在第一时不要顶部分隔线。 */
+${sc}:first-of-type { border-top: 0; padding-top: 8px; }
+${c("label")} { min-width: 0; }
+${c("label")} h2 { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.4; color: ${v.text}; }
+${c("label")} p { margin: 6px 0 0; font-size: 13px; line-height: 1.55; color: ${v.muted}; }
+${c("panel")} {
+  display: flex; flex-direction: column; gap: ${v.panelGap};
+  background: ${v.card}; border: 1px solid ${v.border};
+  border-radius: ${v.cardRadius}; padding: ${v.panelPadding}; box-sizing: border-box;
+}
+${v.cardDark ? cardDarkRule(v, c("panel")) : ""}
+/* 窄屏收成一列：260px 标签栏在设计宽度以下会把输入框挤成一条最小高度都撑不住。
+ *
+ * 媒体查询和容器查询各写一条，原因是宿主把插件塞进的不一定是整窗：
+ *   - 设置页根元素带 container-type 的插件（gt / wl / lc）按**容器**宽度折叠，
+ *     和页面里其余分节同一条断点，不会出现「上面那一节已经单列、反馈区还双列」；
+ *   - 没带容器查询的插件（sp / wc / cli）退到按**视口**折叠。
+ * 两条同时存在时谁窄谁生效，语义就是「任一维度不够宽就折」。
+ *
+ * 阈值取 720：gt / lc 的分节规则就是 720，工作志是 760（略宽一点，无妨）。 */
+@media (max-width: ${v.breakpoint}) {
+  ${sc} { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 20px 0; }
+}
+@container (max-width: ${v.breakpoint}) {
+  ${sc} { grid-template-columns: minmax(0, 1fr); gap: 14px; padding: 20px 0; }
+}
+/* ---------- 反馈区控件 ----------
+ * 六个插件共用这一套：尺寸、圆角、hover、焦点环全部一致。
+ * 色值由调用方传入，这里只管结构与交互。 */
+${c("text")} {
+  width: 100%; min-height: 96px; box-sizing: border-box; resize: vertical;
+  padding: 9px 12px; font: inherit; font-size: 13px; line-height: 1.6;
+  border: 1px solid ${v.border}; border-radius: ${v.radius};
+  background: ${v.surface}; color: ${v.text};
+  transition: border-color 120ms ease;
+}
+${c("text")}::placeholder { color: ${v.muted}; }
+${c("text")}:hover:not(:disabled) { border-color: ${v.accent}; }
+${c("text")}:focus { outline: 2px solid ${v.accent}; outline-offset: -1px; }
+${c("text")}:disabled { opacity: .55; cursor: not-allowed; }
+
+${c("row")} {
+  display: flex; align-items: baseline; justify-content: space-between;
+  gap: 12px; margin-top: 6px; font-size: 12px; color: ${v.muted};
+}
+${c("count")} { font-variant-numeric: tabular-nums; flex: none; }
+/* 额度用完时这句要能读懂，不要靠颜色区分——颜色在深浅色里不一致。 */
+${c("quota")} { text-align: right; }
+
+/* 额度区的「重试」：长得像链接但仍是按钮，键盘可达。 */
+${c("quota-retry")} {
+  margin-left: 6px; padding: 0; border: 0; background: none;
+  font: inherit; font-size: 12px; color: ${v.accent};
+  text-decoration: underline; text-underline-offset: 2px; cursor: pointer;
+}
+${c("quota-retry")}:hover:not(:disabled) { opacity: .8; }
+${c("quota-retry")}:disabled { opacity: .5; cursor: not-allowed; }
+${c("quota-retry")}:focus-visible { outline: 2px solid ${v.accent}; outline-offset: 2px; }
+
+${c("actions")} { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+
+/* <a> 当按钮用没有 <button> 的默认盒模型，补上同样的外观，
+ * 否则两个按钮在基线上对不齐。 */
+${c("issue")} {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; box-sizing: border-box; padding: 0 14px;
+  border: 1px solid ${v.border}; border-radius: ${v.radius};
+  background: ${v.surface}; color: ${v.text};
+  font: inherit; font-size: 13px; line-height: 1; text-decoration: none;
+  cursor: pointer; transition: background-color 120ms ease, border-color 120ms ease;
+}
+${c("issue")}:hover { background: ${v.raised}; border-color: ${v.accent}; }
+${c("issue")}:focus-visible { outline: 2px solid ${v.accent}; outline-offset: 2px; }
+
+${c("send")} {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; box-sizing: border-box; padding: 0 14px;
+  border: 1px solid ${v.accent}; border-radius: ${v.radius};
+  background: ${v.accent}; color: #fff;
+  font: inherit; font-size: 13px; font-weight: 600; line-height: 1; cursor: pointer;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+${c("send")}:hover:not(:disabled) { opacity: .88; }
+${c("send")}:active:not(:disabled) { opacity: .78; }
+${c("send")}:focus-visible { outline: 2px solid ${v.accent}; outline-offset: 2px; }
+${c("send")}:disabled { opacity: .45; cursor: not-allowed; }
+
+/* 成功回执：按钮从「主操作」变成「已完成」——保留描边而不是整块变绿，
+ * 免得和「发送中」的忙碌态混淆；文字本身已改成「已发送」。
+ * opacity:1 是必须的——:disabled 的 .45 会把它又糊成灰色，等于没改。 */
+${c("sent")} {
+  border-color: ${v.ok}; background: transparent; color: ${v.ok};
+  opacity: 1; cursor: default;
+}
+${c("sent")}:hover:not(:disabled) { opacity: 1; background: transparent; }
+
+${c("status")} { margin: 10px 0 0; font-size: 13px; line-height: 1.55; }
+${c("status")}.is-ok { color: ${v.ok}; font-weight: 500; }
+${c("status")}.is-bad { color: ${v.bad}; }
+`.trim();
+}
+
+// ---- ccgui-plugin-shared/markdown-style.mjs ----
+/**
+ * Markdown 的**视觉层**——与 markdown-view 的结构层配对。
+ *
+ * 起因：`renderMarkdown()` 早在共用包里，类名 `${prefix}-md-*` 也统一了，
+ * 但 CSS 一直由各插件手抄。到 2026-11-29 已经漂开：
+ *
+ * | | 每日热点 | 工作区配置 | 力扣 |
+ * |---|---|---|---|
+ * | h1 / h2 | 18 / 16.5px | 16 / 14px | 14px（只到 h3） |
+ * | h4~h6 | 有 | 有 | **没有规则** |
+ * | 表格 | 下边框 + 斑马纹 | 全边框 | **没有规则** |
+ * | pre | 带边框 | 无边框 | 无边框 |
+ * | blockquote / hr | 有 | 有 | **没有规则** |
+ *
+ * 同一份 `renderMarkdown` 产出的内容，在三个插件里字号、表格、引用块全不一样。
+ * 和 feedback 第一轮「行为统一了、外观各抄一份」是同一个病，只是这次更隐蔽：
+ * 结构层早就统一了，所以没人怀疑外观层。
+ *
+ * ## 为什么正文基准取 13px
+ *
+ * 三个插件的取值是 12 / 12.5 / 13。取 13：高分屏上 12px 偏小，
+ * 且这张表最终是**报告正文**，不是辅助信息。需要更紧凑的调用方传 `fontSize`。
+ *
+ * ## 为什么表格用「横线 + 斑马纹」而不是全边框
+ *
+ * 全边框在窄面板里格子挤成一团（工作区配置就是）。横线加浅底在 400px
+ * 宽度下仍然可读，而且和列表行是同一种节奏。
+ */
+
+/** Markdown 视觉层产出的类名后缀（`${prefix}-md-` 之后的部分）。 */
+const MARKDOWN_CLASS_SUFFIXES = Object.freeze([
+  "h1", "h2", "h3", "h4", "h5", "h6",
+  "p", "list", "quote", "hr", "code", "pre", "table-wrap", "table",
+]);
+
+/** 中性兜底值：与 feedback-style 同一套语义，不依赖主题。 */
+function neutralMarkdownVars() {
+  return {
+    border: "rgba(127,127,127,.3)",
+    raised: "rgba(127,127,127,.08)",
+    text: "inherit",
+    muted: "rgba(127,127,127,.85)",
+    accent: "#4c8dff",
+    fontSize: "13px",
+    // 等宽字体。三个插件的写法略有出入（有的带 Menlo，有的带 Liberation Mono），
+    // 取并集——反正都是系统已有的，找不到就退到 monospace。
+    mono:
+      'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace',
+  };
+}
+
+/**
+ * 生成一整套 Markdown 样式。
+ *
+ * @param {string} prefix 与 `renderMarkdown(h, text, { prefix })` 保持一致
+ * @param {object} [vars]
+ * @param {string} [vars.border] 分隔线 / 表格线 / 引用条色
+ * @param {string} [vars.raised] 行内代码 / 代码块 / 表头底色
+ * @param {string} [vars.text] 正文色
+ * @param {string} [vars.muted] 引用块文字色
+ * @param {string} [vars.accent] 链接色
+ * @param {string} [vars.fontSize] 正文字号，默认 13px
+ * @param {string} [vars.mono] 等宽字体栈
+ * @returns {string}
+ */
+function markdownCss(prefix, vars) {
+  const v = Object.assign(neutralMarkdownVars(), vars || {});
+  const c = (name) => "." + prefix + "-md-" + name;
+  const fs = v.fontSize;
+
+  return `
+/* ---------- Markdown 正文 ----------
+ * 字号基准：${fs}。各标题按同一比例缩放，别单独调某一个。 */
+${c("p")} { margin: 0 0 10px; }
+${c("p")}:last-child { margin-bottom: 0; }
+${c("h1")}, ${c("h2")}, ${c("h3")}, ${c("h4")}, ${c("h5")}, ${c("h6")} {
+  margin: 18px 0 8px; font-weight: 600; line-height: 1.35; color: ${v.text};
+}
+${c("h1")}:first-child, ${c("h2")}:first-child, ${c("h3")}:first-child { margin-top: 0; }
+${c("h1")} { font-size: calc(${fs} + 5px); }
+${c("h2")} { font-size: calc(${fs} + 3px); }
+${c("h3")} { font-size: calc(${fs} + 1px); }
+${c("h4")}, ${c("h5")}, ${c("h6")} { font-size: ${fs}; }
+
+/* 列表：解析器在缩进变化时重开一个列表，层级靠行内 marginLeft 表达，
+ * 所以这里只要「不重复给 padding」——给了会和行内缩进叠加。 */
+${c("list")} { margin: 0 0 10px; padding-left: 20px; display: flex; flex-direction: column; gap: 4px; }
+${c("list")} ${c("list")} { margin: 4px 0 0; }
+
+${c("quote")} {
+  margin: 0 0 10px; padding: 2px 0 2px 10px;
+  border-left: 2px solid ${v.border}; color: ${v.muted};
+}
+${c("hr")} { margin: 14px 0; border: 0; border-top: 1px solid ${v.border}; }
+
+${c("code")} {
+  padding: 1px 5px; border-radius: 4px; background: ${v.raised};
+  font-family: ${v.mono}; font-size: calc(${fs} - 1px);
+}
+${c("pre")} {
+  margin: 0 0 10px; padding: 10px 12px; border-radius: 8px;
+  background: ${v.raised}; border: 1px solid ${v.border}; overflow-x: auto;
+}
+${c("pre")} code {
+  font-family: ${v.mono}; font-size: calc(${fs} - 1px); line-height: 1.6; white-space: pre;
+}
+
+/* 表格：横线 + 斑马纹，不用全边框——窄面板里全边框会把格子挤成一团。 */
+${c("table-wrap")} {
+  margin: 0 0 10px; overflow-x: auto;
+  border: 1px solid ${v.border}; border-radius: 8px;
+}
+${c("table")} {
+  width: 100%; min-width: 420px; border-collapse: collapse;
+  font-size: calc(${fs} - .5px); line-height: 1.55;
+}
+${c("table")} th, ${c("table")} td {
+  padding: 7px 10px; text-align: left; vertical-align: top;
+  border-bottom: 1px solid ${v.border}; word-break: break-word;
+}
+${c("table")} th { background: ${v.raised}; font-weight: 600; white-space: nowrap; }
+${c("table")} tbody tr:last-child td { border-bottom: 0; }
+${c("table")} tbody tr:nth-child(even) td { background: ${v.raised}; }
+
+/* 链接：正文里的链接必须是强调色，否则和普通文字分不出来。 */
+${c("p")} a, ${c("list")} a, ${c("quote")} a, ${c("table")} a { color: ${v.accent}; }
+`.trim();
+}
+
+// ---- ccgui-plugin-shared/toast-style.mjs ----
+/**
+ * 操作反馈提示（Toast）的视觉层。
+ *
+ * 六个插件里有四个各写一套：
+ *
+ * | 插件 | 形态 | 盒模型 |
+ * |---|---|---|
+ * | 工作志 | 单个提示，固定在**视口**底部居中 | `position: fixed` |
+ * | 工作区配置 | 提示栈，贴在**面板**底部 | `position: absolute` |
+ * | 力扣 | 提示栈，贴在**面板**底部 | `position: absolute` |
+ * | 斜杠命令 | 行内小标签 | 不是同一个组件，不在本层 |
+ *
+ * 前三种的「盒子」部分（内边距、圆角、字号、边框、ok/err 两态）完全重复，
+ * 只有定位方式不同。本层把这两件事拆开：
+ *
+ *   - `.xx-toast`                容器（纵向排列、间距）
+ *   - `.xx-toast--fixed`         定位：视口底部居中（工作志）
+ *   - `.xx-toast--panel`         定位：贴在父容器底部（工作区配置 / 力扣）
+ *   - `.xx-toast-line`           提示条本体
+ *   - `.xx-toast-line--ok/--err` 两种状态
+ *
+ * ## 一处必须修的隐患
+ *
+ * 工作区配置原来的写法是：
+ *
+ * ```css
+ * background: var(--color-background-primary-default, #232326);
+ * ```
+ *
+ * 兜底值是 `#232326`——**深色**。宿主没提供这个 token 时，浅色主题下就是
+ * 一块黑底黑字。这和 dropdown 那次是同一个坑（见开发指南 §5.8）。
+ * 本层的兜底一律是中性值，深色主题由 `darkSurface` 显式给。
+ */
+
+/** Toast 视觉层产出的类名后缀。 */
+const TOAST_CLASS_SUFFIXES = Object.freeze([
+  "toast",
+  "toast--fixed",
+  "toast--panel",
+  "toast-line",
+  "toast-line--ok",
+  "toast-line--err",
+]);
+
+/** 中性兜底值：不依赖主题。 */
+function neutralToastVars() {
+  return {
+    border: "rgba(127,127,127,.3)",
+    surface: "#ffffff",
+    text: "inherit",
+    muted: "rgba(127,127,127,.85)",
+    ok: "#2f9e44",
+    bad: "#d9534f",
+    // 两态描边。默认取正文边框色，调用方有更精确的值再传。
+    okBorder: "rgba(47,158,68,.35)",
+    badBorder: "rgba(217,83,79,.35)",
+    radius: "8px",
+    fontSize: "13px",
+    // 面板内定位的内缩。力扣 / 工作区配置都是 12px。
+    inset: "12px",
+    // 视口底部定位的离底距离。
+    bottom: "24px",
+    // 视口定位的最大宽度（超出就换行，不撑满整窗）。
+    maxWidth: "440px",
+    zIndex: "10",
+    // 深色主题下的提示条底色。给了才产出三路覆盖。
+    darkSurface: "",
+    // 类名映射。默认是 BEM 风格；插件沿用老类名时传进来。
+    names: null,
+  };
+}
+
+/** 深色主题下提示条底色的三路覆盖，与 feedback-style 的 cardDark 同构。 */
+function darkSurfaceRule(v, selector) {
+  return `/* 深色主题：提示条底色单独给一个值，否则深色宿主下是一块白板。
+ * 三路与开发指南 §5.8 一致：宿主切 .dark / 类名挂在 <html> / 只有系统偏好。 */
+.dark ${selector}, html.dark ${selector} { background: ${v.darkSurface}; }
+@media (prefers-color-scheme: dark) {
+  ${selector} { background: ${v.darkSurface}; }
+}`;
+}
+
+/**
+ * 生成 Toast CSS。
+ *
+ * @param {string} prefix 类名前缀
+ * @param {object} [vars]
+ * @param {string} [vars.border] 提示条边框色
+ * @param {string} [vars.surface] 提示条底色（浅色），默认 #ffffff
+ * @param {string} [vars.darkSurface] 提示条底色（深色）。给定后才产出深色覆盖。
+ * @param {string} [vars.text] 正文色
+ * @param {string} [vars.ok] 成功色
+ * @param {string} [vars.bad] 失败色
+ * @param {string} [vars.okBorder] 成功态描边色
+ * @param {string} [vars.badBorder] 失败态描边色
+ * @param {string} [vars.radius] 圆角，默认 8px
+ * @param {string} [vars.fontSize] 字号，默认 13px
+ * @param {string} [vars.inset] 面板内定位的内缩，默认 12px
+ * @param {string} [vars.bottom] 视口定位的离底距离，默认 24px
+ * @param {string} [vars.maxWidth] 视口定位的最大宽度，默认 440px
+ * @param {string} [vars.zIndex] 层级，默认 10
+ * @param {object} [vars.names] 类名映射（不带点），缺项走默认 `xx-toast*`
+ * @returns {string}
+ */
+function toastCss(prefix, vars) {
+  const v = Object.assign(neutralToastVars(), vars || {});
+  // 类名映射。默认产出 BEM 风格（`.xx-toast` / `.xx-toast--fixed` /
+  // `.xx-toast-line` / `.xx-toast-line--ok`）；插件若已有现成类名
+  // （wc / lc 的两态是 `.wc-toast-ok` 而不是 `.wc-toast-line--ok`），
+  // 传进来即可复用规则、不必改 DOM。
+  const names = Object.assign(
+    {
+      base: prefix + "-toast",
+      fixed: prefix + "-toast--fixed",
+      panel: prefix + "-toast--panel",
+      line: prefix + "-toast-line",
+      ok: prefix + "-toast-line--ok",
+      err: prefix + "-toast-line--err",
+    },
+    v.names || {},
+  );
+  const dot = (name) => "." + name;
+  const keyframes = prefix + "-toast-in";
+
+  return `
+/* ---------- 操作反馈 ---------- */
+${dot(names.base)} { display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+
+/* 贴在父容器底部：面板内的操作（刷新、保存、复制）用它。 */
+${dot(names.panel)} {
+  position: absolute; left: ${v.inset}; right: ${v.inset}; bottom: ${v.inset};
+  z-index: ${v.zIndex};
+}
+
+/* 固定在视口底部居中：页面级操作，滚到哪都看得见。 */
+${dot(names.fixed)} {
+  position: fixed; left: 50%; bottom: ${v.bottom}; transform: translateX(-50%);
+  z-index: ${v.zIndex}; width: max-content;
+  max-width: min(${v.maxWidth}, calc(100vw - 32px));
+  box-sizing: border-box;
+  animation: ${keyframes} .16s ease;
+}
+@keyframes ${keyframes} {
+  from { opacity: 0; transform: translate(-50%, 6px); }
+  to { opacity: 1; transform: translate(-50%, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  ${dot(names.fixed)} { animation: none; }
+}
+
+/* 提示条本体。底色必须不透明：半透明会叠在下面的列表文字上，读不清。 */
+${dot(names.line)} {
+  padding: 9px 12px; border-radius: ${v.radius};
+  font-size: ${v.fontSize}; line-height: 1.45;
+  border: 1px solid ${v.border};
+  background: ${v.surface}; color: ${v.text};
+}
+${v.darkSurface ? darkSurfaceRule(v, dot(names.line)) : ""}
+
+/* 两态用文字色 + 描边表达，不整块染色——和反馈区的成功回执同一套克制。
+ * 描边色由调用方传 okBorder / badBorder，不用 color-mix：
+ * 那需要给每个色值再套一层 alpha，而调用方手里本来就有 rgba。 */
+${dot(names.ok)} { color: ${v.ok}; border-color: ${v.okBorder}; }
+${dot(names.err)} { color: ${v.bad}; border-color: ${v.badBorder}; }
+`.trim();
 }
 
 // ---- ccgui-plugin-shared/markdown.mjs ----
@@ -1681,6 +2257,131 @@ function createDropdown(getR, opts) {
   };
 }
 
+// ---- ccgui-plugin-shared/segmented.mjs ----
+/**
+ * 分段控件（segmented control）：一排互斥按钮，选一个值。
+ *
+ * 为什么不和 Dropdown 合并成一个组件：**语义不同**。分段控件是「能从列表里
+ * 一眼看出有几个选项」的场合用的，所以平铺；下拉是「选项多到摆不开」才用。
+ * 每日热点的注释写得很清楚——视图切换是最高频操作，收进下拉等于每次都多一次
+ * 点击，而且入口一藏起来用户根本不知道还有别的视图。
+ *
+ * 抽之前四个插件各写一份，行为和可访问性已经漂开：
+ *
+ * | 插件 | 类名 | role / aria | 禁用 | 焦点环 |
+ * |---|---|---|---|---|
+ * | 每日热点 | `gt-seg-item` + `is-on` | `role=group` + `aria-label` + `aria-pressed` | — | 有 |
+ * | 力扣 | `lc-seg-item` + `is-active` | **完全没有** | — | **没有** |
+ * | 工作志 | 裸 `<button>` + `on` | **完全没有** | 有 | **没有** |
+ * | 工作区配置 | `wc-btn` + `wc-on` | `aria-pressed`（只有一处有 `aria-label`） | 有 | **没有** |
+ *
+ * 也就是说三个插件的分段控件在屏幕阅读器里是一排没有组名、没有选中态的按钮。
+ * 这是缺陷，不是风格差异。
+ *
+ * ## 与 Dropdown 一样：只产出结构与类名，不产出 CSS
+ *
+ * 视觉形态有两种且都是有意的——
+ *
+ *   - **分离式**（gt / lc / wl）：容器 `padding: 2px; gap: 2px`，每项自带圆角
+ *   - **连体式**（wc）：容器 `overflow: hidden`，相邻项之间一条 1px 分隔线
+ *
+ * 连体式是 iOS 分段控件的经典形态，工作区配置用它是为了在最窄的面板里省下
+ * 每个按钮的左右内边距；强行统一会改变用户看得见的界面。所以类名统一、样式归插件，
+ * 类名清单见 SEGMENTED_CLASS_SUFFIXES，validate-core 据此检查插件有没有写全 CSS。
+ *
+ * ## 键盘：只用原生 Tab，不做方向键
+ *
+ * 这里用的是 toggle button 模式（`role="group"` + `aria-pressed`），不是
+ * listbox / tablist，规范允许 Tab 逐个聚焦，方向键不是必须。原生 `<button>`
+ * 自带 Tab 聚焦与 Enter / Space 激活，一行都不用写。加方向键需要 roving tabindex
+ * 与 ref 管理，收益配不上复杂度——四个插件现状也都没有。
+ */
+
+/** 分段控件会产出的全部类名后缀。 */
+const SEGMENTED_CLASS_SUFFIXES = Object.freeze(["seg", "seg-item"]);
+
+/**
+ * 造一个 Segmented 组件。
+ *
+ * `getR` 是**取 React 的函数**而不是 React 本身——插件的 `appCtx` 要等 activate
+ * 才赋值，顶层写 `createSegmented(appCtx.react, ...)` 拿到的是 null。
+ *
+ * 选项形状：`{ value, label, disabled?, title? }`
+ *   - `value` 与 Dropdown 一致，方便两处共用同一份数据。
+ *   - `disabled` 可以是布尔值，也可以用 `isDisabled(option)` 回调——语义一样，
+ *     回调那种是给「禁用条件依赖选中值或外部状态」的调用方用的（技能四态里
+ *     「跟随」会因团队层已禁用而变灰）。
+ *   - `title` 落到按钮的 title 属性。分段按钮只有两三个字，光看字判断不了
+ *     后果，悬停要给完整说明。
+ *
+ * 默认**点当前项不重发 onChange**：分段控件是单选语义（radio），重选没有意义；
+ * 而调用方那边通常是一次写盘或网络请求，重发等于白跑一趟。
+ * 少数「再点一次回到默认」的交互（工作区配置的记忆页：点「仅正文」两下回分栏）
+ * 传 `allowReselect: true` 打开。
+ *
+ * @param {() => object} getR  返回 { createElement }
+ * @param {{ prefix: string }} opts  prefix 决定类名，如 "gt" → gt-seg / gt-seg-item
+ */
+function createSegmented(getR, opts) {
+  const prefix = (opts && opts.prefix) || "seg";
+  const base = prefix + "-seg";
+
+  return function Segmented(props) {
+    const R = getR();
+    const h = R.createElement;
+
+    const options = Array.isArray(props.options) ? props.options : [];
+    const value = props.value == null ? "" : String(props.value);
+
+    /**
+     * 统一的禁用判断。每个用到「这一项能不能点」的地方都走它，
+     * 不要有的地方读 `option.disabled`、有的地方调回调——两套判断迟早分叉。
+     */
+    const disabledOf = (option) => {
+      if (!option) return true;
+      if (typeof props.isDisabled === "function") return Boolean(props.isDisabled(option));
+      return Boolean(option.disabled);
+    };
+
+    return h(
+      "div",
+      {
+        // className 透传：调用方常靠它做布局（`.wl-range .wl-seg` 的宽度约束）。
+        className: base + (props.className ? " " + props.className : ""),
+        // 组名必须有：没有 aria-label 的 role=group 在屏幕阅读器里会被跳过，
+        // 用户听到的只是几颗孤立的按钮。
+        role: "group",
+        "aria-label": props.ariaLabel || undefined,
+      },
+      options.map((option) => {
+        const on = String(option.value) === value;
+        const disabled = Boolean(props.disabled) || disabledOf(option);
+        return h(
+          "button",
+          {
+            key: String(option.value),
+            type: "button",
+            className: base + "-item" + (on ? " is-on" : ""),
+            disabled,
+            title: option.title || undefined,
+            // 选中态的两条通道：`is-on` 给 CSS，`aria-pressed` 给读屏。
+            // 只写视觉的话，读屏用户完全听不出当前停在哪个视图上。
+            "aria-pressed": on ? "true" : "false",
+            onClick: () => {
+              if (disabled) return;
+              // 点当前项默认不重发 onChange：调用方那边通常是一次网络请求或写盘。
+              // `allowReselect` 给「再点一次回到默认」的交互留口子。
+              if (!props.allowReselect && String(option.value) === value) return;
+              props.onChange(option.value);
+            },
+          },
+          option.label,
+        );
+      }),
+    );
+  };
+}
+
 
 const SCAN_SOURCE = "/* 三态模型：项目级配置只表达「跟随全局 / 启用 / 禁用」，不碰全局文件。\n * 纯函数，浏览器与 node 都能跑；写操作一律返回新对象。 */\n\nconst PROJECT_SETTINGS_REL = \".claude/settings.local.json\";\nconst SHARED_SETTINGS_REL = \".claude/settings.json\";\n\nconst TRI_STATES = [\"inherit\", \"on\", \"off\"];\n// MCP 只有 denylist 可写：项目级能禁用，不能解除全局的禁用。\nconst MCP_STATES = [\"inherit\", \"off\"];\n// 技能官方是四态（code.claude.com/docs/en/skills）：\n//   on                  名称和描述都给 Claude\n//   name-only           只给名称，省掉描述\n//   user-invocable-only 对 Claude 隐藏，只留 / 菜单手动调用\n//   off                 两边都隐藏\n// 后两者不是「禁用」，早先按 on 处理会在用户点「启用」时把原值改写掉。\nconst SKILL_VALUES = [\"on\", \"name-only\", \"user-invocable-only\", \"off\"];\nconst SKILL_STATES = [\"inherit\"].concat(SKILL_VALUES);\n\nconst has = (obj, key) =>\n  obj !== null && typeof obj === \"object\" && Object.prototype.hasOwnProperty.call(obj, key);\n\n/** settings 是 JSON 文档，深拷贝用 JSON 往返即可；不依赖 structuredClone。 */\nfunction cloneSettings(settings) {\n  return settings && typeof settings === \"object\" ? JSON.parse(JSON.stringify(settings)) : {};\n}\n\n/** 空键不落盘：面板把某栏全部改回「跟随全局」时，文件里不该留下空对象。 */\nfunction prune(settings) {\n  const next = cloneSettings(settings);\n  if (next.enabledPlugins && Object.keys(next.enabledPlugins).length === 0) delete next.enabledPlugins;\n  if (Array.isArray(next.deniedMcpServers) && next.deniedMcpServers.length === 0) delete next.deniedMcpServers;\n  if (next.skillOverrides && Object.keys(next.skillOverrides).length === 0) delete next.skillOverrides;\n  // 项目 .mcp.json 的逐个审批名单，Claude Code 也写在这份文件里。\n  if (Array.isArray(next.enabledMcpjsonServers) && next.enabledMcpjsonServers.length === 0) delete next.enabledMcpjsonServers;\n  if (Array.isArray(next.disabledMcpjsonServers) && next.disabledMcpjsonServers.length === 0) delete next.disabledMcpjsonServers;\n  return next;\n}\n\nfunction assertState(state, allowed, kind) {\n  if (!allowed.includes(state)) {\n    throw new Error(`${kind} 不支持的状态：${state}（允许 ${allowed.join(\" / \")}）`);\n  }\n}\n\n/* ------------------------------------------------------------ plugin */\n\nfunction getPluginState(project, id) {\n  if (!has(project.enabledPlugins, id)) return \"inherit\";\n  return project.enabledPlugins[id] === false ? \"off\" : \"on\";\n}\n\nfunction setPluginState(project, id, state) {\n  assertState(state, TRI_STATES, \"plugin\");\n  const next = cloneSettings(project);\n  if (state === \"inherit\") {\n    if (has(next.enabledPlugins, id)) delete next.enabledPlugins[id];\n  } else {\n    next.enabledPlugins = { ...(next.enabledPlugins || {}), [id]: state === \"on\" };\n  }\n  return prune(next);\n}\n\n/* ------------------------------------------------------------ mcp */\n\nfunction getMcpState(project, serverName) {\n  const list = project.deniedMcpServers;\n  if (!Array.isArray(list)) return \"inherit\";\n  return list.some((entry) => entry && entry.serverName === serverName) ? \"off\" : \"inherit\";\n}\n\n/** 只增删 serverName 条目；serverCommand / serverUrl 条目原样保留。 */\nfunction setMcpState(project, serverName, state) {\n  if (state === \"on\") {\n    throw new Error(\"MCP 项目级无法显式启用：全局已禁用时不受项目控制，请改用 inherit\");\n  }\n  assertState(state, MCP_STATES, \"mcp\");\n  const next = cloneSettings(project);\n  const list = Array.isArray(next.deniedMcpServers) ? next.deniedMcpServers.slice() : [];\n  const filtered = list.filter((entry) => !(entry && entry.serverName === serverName));\n  if (state === \"off\") filtered.push({ serverName });\n  next.deniedMcpServers = filtered;\n  return prune(next);\n}\n\n/* ------------------------------------------------------------ skill */\n\nfunction getSkillState(project, name) {\n  if (!has(project.skillOverrides, name)) return \"inherit\";\n  const value = project.skillOverrides[name];\n  // 未知取值原样返回，交给界面显示成「其它」并只读；猜成 on 会误导，\n  // 而且后续任何一次写入都会把它覆盖掉。\n  return SKILL_VALUES.includes(value) ? value : \"unknown\";\n}\n\nfunction setSkillState(project, name, state) {\n  // 只拒绝面板自己不认识的值；unknown 是读取态，不是可写状态。\n  assertState(state, SKILL_STATES, \"skill\");\n  const next = cloneSettings(project);\n  if (state === \"inherit\") {\n    if (has(next.skillOverrides, name)) delete next.skillOverrides[name];\n  } else {\n    next.skillOverrides = { ...(next.skillOverrides || {}), [name]: state };\n  }\n  return prune(next);\n}\n\n/* ------------------------------------------------------------ 项目 .mcp.json 审批 */\n\n// Claude Code 把项目 .mcp.json 里 server 的审批结果写在 .claude/settings.local.json\n// （和本插件同一个文件），三个键：\n//   enableAllProjectMcpServers: true   全部批准，不再弹窗\n//   enabledMcpjsonServers: [name…]     逐个批准\n//   disabledMcpjsonServers: [name…]    逐个拒绝；优先级高于前两者\n// 未出现在任何名单里且没开「全部批准」时，server 是待审批状态：不连、界面上不该显示成生效。\n//\n// 还有一层别处管不到：工作区没被信任时（~/.claude.json 的 projects[ws]\n// .hasTrustDialogAccepted 不为 true），**批准一律不生效**，仍然停在待审批；\n// 拒绝不受影响。这条是 2026-11-24 用 claude 2.1.319 实测确认的。\n\nfunction getMcpApproval(project, serverName) {\n  const disabled = Array.isArray(project.disabledMcpjsonServers) ? project.disabledMcpjsonServers : [];\n  if (disabled.includes(serverName)) return \"rejected\";\n  const enabled = Array.isArray(project.enabledMcpjsonServers) ? project.enabledMcpjsonServers : [];\n  if (enabled.includes(serverName)) return \"approved\";\n  if (project.enableAllProjectMcpServers === true) return \"approved\";\n  return \"pending\";\n}\n\n/**\n * 只改这一个 server 的审批结果，不动「全部批准」这个总开关。\n *\n * 传 \"pending\" 表示从两个名单里都移除。注意：如果 enableAllProjectMcpServers\n * 已是 true，移除后仍然是 approved——这是 Claude Code 的语义，不是这里能改的，\n * 所以界面要据此提示。返回里带上生效结果，调用方可直接显示。\n */\nfunction setMcpApproval(project, serverName, state) {\n  assertState(state, [\"approved\", \"rejected\", \"pending\"], \"mcp 审批\");\n  const next = cloneSettings(project);\n  const pick = (list) => (Array.isArray(list) ? list.filter((n) => n !== serverName) : []);\n  const enabled = pick(next.enabledMcpjsonServers);\n  const disabled = pick(next.disabledMcpjsonServers);\n  if (state === \"approved\") enabled.push(serverName);\n  else if (state === \"rejected\") disabled.push(serverName);\n  if (enabled.length) next.enabledMcpjsonServers = enabled;\n  else delete next.enabledMcpjsonServers;\n  if (disabled.length) next.disabledMcpjsonServers = disabled;\n  else delete next.disabledMcpjsonServers;\n  // 总开关开着时「待审批」无法靠单个名单实现，如实回报，让界面说明原因。\n  const blockedByAll = state === \"pending\" && next.enableAllProjectMcpServers === true;\n  return { settings: prune(next), effective: blockedByAll ? \"approved\" : state };\n}\n\n/**\n * server 到底连没连上，以及卡在哪一层。返回 null 表示确实会连接。\n *\n * 五道闸按 Claude Code 的判定顺序排列（2026-11-24 用 2.1.319 实测）：\n *   global-denied   ~/.claude/settings.json 的 deniedMcpServers（对象格式才生效）\n *   project-denied  本项目 deniedMcpServers\n *   rejected        项目 .mcp.json 的拒绝，任何情况下都生效\n *   pending         还没批准\n *   untrusted       批准了，但工作区没被信任 —— 批准不生效，仍停在待审批\n *   runtime-disabled /mcp 里手动关掉的（~/.claude.json 项目条目的 disabledMcpServers）\n */\nfunction mcpBlockReason({ globalDenied, projectDenied, approval, trusted, runtimeDisabled }) {\n  if (globalDenied) return \"global-denied\";\n  if (projectDenied) return \"project-denied\";\n  if (approval === \"rejected\") return \"rejected\";\n  if (approval === \"pending\") return \"pending\";\n  // 未信任时 Claude Code 连「已批准」都不认，这是最容易漏的一层：\n  // 面板写批准、文件里也确实写着批准，实际却还是待审批。\n  // 只挡批准这一侧——没有审批可挡的 server（user/local/plugin 来源）不受影响，\n  // 否则 !undefined 会把它们全部误判成未信任。\n  if (approval === \"approved\" && !trusted) return \"untrusted\";\n  // /mcp 的手动开关（disabledMcpServers）同样录在 ~/.claude.json 的项目条目里，\n  // 未信任时 Claude Code 根本不看它，这里也就不能据此说「被关了」。\n  if (runtimeDisabled && trusted) return \"runtime-disabled\";\n  return null;\n}\n\n/* ------------------------------------------------------------ 展示用 */\n\n/** 项目覆盖了多少项；panel tab 的徽标数字。 */\nfunction overrideCount(project) {\n  const plugins = project.enabledPlugins ? Object.keys(project.enabledPlugins).length : 0;\n  const mcp = Array.isArray(project.deniedMcpServers)\n    ? project.deniedMcpServers.filter((entry) => entry && entry.serverName).length\n    : 0;\n  const skills = project.skillOverrides ? Object.keys(project.skillOverrides).length : 0;\n  const approvals = (Array.isArray(project.enabledMcpjsonServers) ? project.enabledMcpjsonServers.length : 0)\n    + (Array.isArray(project.disabledMcpjsonServers) ? project.disabledMcpjsonServers.length : 0)\n    + (project.enableAllProjectMcpServers === true ? 1 : 0);\n  return plugins + mcp + skills + approvals;\n}\n\n/** 项目态优先；inherit 时回落到全局态。 */\nfunction effectiveState(projectState, globalState) {\n  if (projectState && projectState !== \"inherit\") return projectState;\n  return globalState || \"unknown\";\n}\n\n/* 子进程：读写项目级 Claude Code 配置。\n *\n * 插件本体拿不到文件系统，只能把这份脚本落盘后经 exec:node 执行。\n * 构建时 scripts/build.mjs 会把 src/lib/model.mjs 的源码内联进来，\n * 所以这里唯一允许的兄弟 import 是 model；其余只能用 node 内置模块。\n *\n * 用法：\n *   node config-io.mjs scan <workspace>\n *   node config-io.mjs set  <workspace> <plugin|mcp|skill> <id> <inherit|on|off>\n *   node config-io.mjs probe <workspace> <serverName>   ← 会真的启动 server\n * 输出：单行 JSON，ok=false 时附带 error。\n */\n\nimport fs from \"node:fs\";\nimport os from \"node:os\";\nimport path from \"node:path\";\nimport { spawnSync } from \"node:child_process\";\n\nconst HOME = process.env.USERPROFILE || process.env.HOME || os.homedir();\n// 设了 CLAUDE_CONFIG_DIR 时，Claude Code 会把 settings.json、.claude.json、\n// plugins/、projects/ 全部搬进这个目录（官方文档：该页所有 ~/.claude 路径都改到这里）。\n// 硬编码 ~/.claude 会读到一片空，面板显示成「什么都没配」。实测 2.1.319 确实如此。\n// 注意 .claude.json 只在设了这个变量时才跟着走，默认仍在 HOME 根上。\nconst CONFIG_DIR = process.env.CLAUDE_CONFIG_DIR\n  ? path.resolve(process.env.CLAUDE_CONFIG_DIR)\n  : path.join(HOME, \".claude\");\nconst CLAUDE_DIR = CONFIG_DIR;\nconst CLAUDE_JSON = process.env.CLAUDE_CONFIG_DIR\n  ? path.join(CONFIG_DIR, \".claude.json\")\n  : path.join(HOME, \".claude.json\");\n\nfunction readJson(file) {\n  try {\n    let text = fs.readFileSync(file, \"utf8\");\n    if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);\n    return JSON.parse(text);\n  } catch {\n    return null;\n  }\n}\n\n/**\n * 严格读取：把「文件不存在」和「存在但解析失败」分开。\n *\n * 写入前必须用这个。settings.local.json 里可能同时住着用户手写的 permissions、\n * hooks、env 等键；一旦解析失败就被当成空对象写回，等于整份配置被清空。\n * 这种情况要么报错停止，要么提示用户自己修，绝不能静默覆盖。\n */\nfunction readJsonStrict(file) {\n  let text;\n  try {\n    text = fs.readFileSync(file, \"utf8\");\n  } catch (err) {\n    if (err && err.code === \"ENOENT\") return { value: null, error: null };\n    return { value: null, error: \"读取失败：\" + ((err && err.message) || err) };\n  }\n  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);\n  // 空文件按「还没配置」处理，写回时自然变成一份新配置。\n  if (!text.trim()) return { value: null, error: null };\n  try {\n    const value = JSON.parse(text);\n    if (value === null || typeof value !== \"object\" || Array.isArray(value)) {\n      return { value: null, error: \"顶层不是 JSON 对象\" };\n    }\n    return { value, error: null };\n  } catch (err) {\n    return { value: null, error: String((err && err.message) || err) };\n  }\n}\n\n/** 写之前读；文件坏了就抛错，宁可这次操作失败也不吞掉用户的其它配置。 */\nfunction readForWrite(file) {\n  const { value, error } = readJsonStrict(file);\n  if (error) {\n    throw new Error(\"项目配置不是合法 JSON，为避免覆盖已停止写入：\" + file + \"（\" + error + \"）\");\n  }\n  return value || {};\n}\n\nfunction writeJsonAtomic(file, data) {\n  fs.mkdirSync(path.dirname(file), { recursive: true });\n  const tmp = file + \".tmp-\" + process.pid;\n  const body = JSON.stringify(data, null, 2) + \"\\n\";\n  fs.writeFileSync(tmp, body, \"utf8\");\n  fs.renameSync(tmp, file);\n}\n\nconst norm = (p) => String(p || \"\").replace(/\\\\/g, \"/\").replace(/\\/+$/, \"\").toLowerCase();\n\nfunction findProjectEntry(config, ws) {\n  const projects = (config && config.projects) || {};\n  const target = norm(ws);\n  const key = Object.keys(projects).find((k) => norm(k) === target);\n  return key ? projects[key] : null;\n}\n\nfunction listSkillDirs(root, source, plugin) {\n  const out = [];\n  let entries = [];\n  try {\n    entries = fs.readdirSync(root, { withFileTypes: true });\n  } catch {\n    return out;\n  }\n  for (const entry of entries) {\n    if (!entry.isDirectory()) continue;\n    const md = path.join(root, entry.name, \"SKILL.md\");\n    if (!fs.existsSync(md)) continue;\n    const meta = readSkillMeta(md);\n    // 技能名优先取 frontmatter 的 name，目录名只是回落（官方文档明确）。\n    // 用目录名当键时，一旦两者不一致，写进 skillOverrides 的键就对不上\n    // Claude Code 认的那个名字，开关看起来生效、实际什么也没改。\n    out.push({\n      name: meta.name || entry.name,\n      dirName: entry.name,\n      source,\n      plugin: plugin || null,\n      path: md,\n      description: meta.description,\n    });\n  }\n  return out;\n}\n\nfunction installedPlugins() {\n  const raw = readJson(path.join(CLAUDE_DIR, \"plugins\", \"installed_plugins.json\"));\n  const map = {};\n  const plugins = (raw && raw.plugins) || {};\n  for (const [id, list] of Object.entries(plugins)) {\n    if (!Array.isArray(list) || list.length === 0) continue;\n    const pick = list.find((e) => e && e.scope === \"user\") || list[0];\n    map[id] = {\n      installPath: pick && pick.installPath ? pick.installPath : \"\",\n      scopes: list.map((e) => e && e.scope).filter(Boolean),\n    };\n  }\n  return map;\n}\n\n/** 插件 .mcp.json 有两种写法：{ mcpServers: { name: cfg } } 和扁平的 { name: cfg }。 */\nfunction pluginServers(cfg) {\n  if (!cfg || typeof cfg !== \"object\") return {};\n  const wrapped = cfg.mcpServers || cfg.servers;\n  if (wrapped && typeof wrapped === \"object\") return wrapped;\n  const out = {};\n  for (const [key, value] of Object.entries(cfg)) {\n    if (value && typeof value === \"object\"\n      && (\"command\" in value || \"url\" in value || \"type\" in value)) {\n      out[key] = value;\n    }\n  }\n  return out;\n}\n\n/** 插件描述：优先 .claude-plugin/plugin.json，其次根目录的 plugin.json / manifest.json。 */\nfunction pluginDescription(dir) {\n  if (!dir) return \"\";\n  for (const rel of [\".claude-plugin/plugin.json\", \"plugin.json\", \"manifest.json\"]) {\n    const cfg = readJson(path.join(dir, rel));\n    if (cfg && typeof cfg.description === \"string\" && cfg.description.trim()) {\n      return cfg.description.trim();\n    }\n  }\n  return \"\";\n}\n\n/** SKILL.md frontmatter 里的 name 与 description；只读前 50 行。 */\nfunction readSkillMeta(file) {\n  const meta = { name: \"\", description: \"\" };\n  try {\n    const lines = fs.readFileSync(file, \"utf8\").split(/\\r?\\n/).slice(0, 50);\n    if (!lines.length || lines[0].trim() !== \"---\") return meta;\n    let collecting = false;\n    const block = [];\n    for (let i = 1; i < lines.length; i++) {\n      const line = lines[i];\n      if (line.trim() === \"---\") break;\n      if (collecting) {\n        if (/^\\s+\\S/.test(line)) { block.push(line.trim()); continue; }\n        collecting = false;\n      }\n      const nameMatch = /^name:\\s*(.*)$/.exec(line);\n      if (nameMatch && !meta.name) {\n        meta.name = nameMatch[1].replace(/^[\"']|[\"']$/g, \"\").trim();\n        continue;\n      }\n      const match = /^description:\\s*(.*)$/.exec(line);\n      if (match) {\n        const value = match[1].trim();\n        if (/^[|>][-+]?$/.test(value)) { collecting = true; continue; }\n        meta.description = value.replace(/^[\"']|[\"']$/g, \"\").trim();\n      }\n    }\n    if (collecting || block.length) meta.description = meta.description || block.join(\" \").trim();\n    return meta;\n  } catch {\n    return meta;\n  }\n}\n\nfunction mcpDescription(cfg) {\n  if (!cfg || typeof cfg !== \"object\") return \"\";\n  if (typeof cfg.url === \"string\") return cfg.url;\n  if (typeof cfg.command === \"string\") {\n    const args = Array.isArray(cfg.args) ? \" \" + cfg.args.join(\" \") : \"\";\n    return (cfg.command + args).trim();\n  }\n  return \"\";\n}\n\nfunction scan(ws) {\n  const globalSettings = readJson(path.join(CLAUDE_DIR, \"settings.json\")) || {};\n  const globalConfig = readJson(CLAUDE_JSON) || {};\n  const localPath = path.join(ws, PROJECT_SETTINGS_REL);\n  const sharedPath = path.join(ws, SHARED_SETTINGS_REL);\n  // 坏掉的文件不能被当成「没有配置」：那样界面会显示成全部跟随全局，\n  // 用户再点一下就覆盖掉了。这里如实读，坏的单独报出来。\n  const localRead = readJsonStrict(localPath);\n  const local = localRead.value || {};\n  const shared = readJson(sharedPath) || {};\n\n  // 项目层：local 压过 shared；面板只写 local。\n  const projectLayer = Object.assign({}, shared, local);\n  for (const key of [\"enabledPlugins\", \"skillOverrides\"]) {\n    if (shared[key] || local[key]) {\n      projectLayer[key] = Object.assign({}, shared[key] || {}, local[key] || {});\n    }\n  }\n  if (Array.isArray(shared.deniedMcpServers) || Array.isArray(local.deniedMcpServers)) {\n    projectLayer.deniedMcpServers = [\n      ...(Array.isArray(shared.deniedMcpServers) ? shared.deniedMcpServers : []),\n      ...(Array.isArray(local.deniedMcpServers) ? local.deniedMcpServers : []),\n    ];\n  }\n\n  /* ---------------- plugins ---------------- */\n\n  const installed = installedPlugins();\n  const pluginIds = new Set(Object.keys(globalSettings.enabledPlugins || {}));\n  for (const id of Object.keys(installed)) pluginIds.add(id);\n\n  const plugins = [];\n  for (const id of [...pluginIds].sort()) {\n    const at = id.lastIndexOf(\"@\");\n    const name = at > 0 ? id.slice(0, at) : id;\n    const marketplace = at > 0 ? id.slice(at + 1) : \"\";\n    const enabled = globalSettings.enabledPlugins && globalSettings.enabledPlugins[id];\n    const globalState = enabled === false ? \"off\" : enabled === true ? \"on\" : \"unknown\";\n    const projectState = getPluginState(projectLayer, id);\n    plugins.push({\n      kind: \"plugin\",\n      id,\n      name,\n      marketplace,\n      installed: Boolean(installed[id]),\n      installPath: installed[id] ? installed[id].installPath : \"\",\n      description: installed[id] ? pluginDescription(installed[id].installPath) : \"\",\n      globalState,\n      projectState,\n      // 面板只能写 local；shared 是被仓库共享的团队配置，单独列出以便界面说明「跟随」会落到哪一层。\n      localState: getPluginState(local, id),\n      sharedState: getPluginState(shared, id),\n      effectiveState: effectiveState(projectState, globalState),\n    });\n  }\n\n  /* ---------------- mcp ---------------- */\n\n  const userMcp = globalConfig.mcpServers || {};\n  const globalConfigProject = findProjectEntry(globalConfig, ws) || {};\n  const localMcp = globalConfigProject.mcpServers || {};\n  const projectMcp = (readJson(path.join(ws, \".mcp.json\")) || {}).mcpServers || {};\n\n  // 插件自带的 MCP：plugin 包里的 .mcp.json，同样能被 deniedMcpServers 拦住。\n  const pluginMcp = {};\n  for (const [id, info] of Object.entries(installed)) {\n    if (!info.installPath) continue;\n    const cfg = readJson(path.join(info.installPath, \".mcp.json\"));\n    const at = id.lastIndexOf(\"@\");\n    const pluginName = at > 0 ? id.slice(0, at) : id;\n    for (const [name, value] of Object.entries(pluginServers(cfg))) {\n      if (!(name in pluginMcp)) pluginMcp[name] = { plugin: pluginName, config: value };\n    }\n  }\n\n  const mcpNames = new Set([\n    ...Object.keys(userMcp),\n    ...Object.keys(localMcp),\n    ...Object.keys(projectMcp),\n    ...Object.keys(pluginMcp),\n  ]);\n\n  const globalDenied = Array.isArray(globalSettings.deniedMcpServers)\n    ? globalSettings.deniedMcpServers\n    : [];\n\n  // 项目 .mcp.json 的审批结果同样写在 settings.local.json；团队层与全局层也可能\n  // 设过。布尔开关按 local > shared > 全局 取值，两个名单取并集——拒绝优先，\n  // 所以并集不会把某一层的拒绝「合并掉」。\n  const approvalLayer = (() => {\n    const out = {};\n    for (const layer of [globalSettings, shared, local]) {\n      if (layer.enableAllProjectMcpServers !== undefined) {\n        out.enableAllProjectMcpServers = layer.enableAllProjectMcpServers;\n      }\n      for (const key of [\"enabledMcpjsonServers\", \"disabledMcpjsonServers\"]) {\n        if (Array.isArray(layer[key])) {\n          out[key] = [...new Set([...(out[key] || []), ...layer[key]])];\n        }\n      }\n    }\n    return out;\n  })();\n\n  // 工作区信任与 /mcp 的手动开关都住在 ~/.claude.json 的项目条目里，\n  // 不在任何 settings 文件，所以前面几条读取路径都碰不到。\n  // hasTrustDialogAccepted 只有显式 true 才算信任；未设置、false 都按未信任处理。\n  const workspaceTrusted = globalConfigProject.hasTrustDialogAccepted === true;\n  // /mcp 里关掉的 server，键名是 disabledMcpServers（没有 Mcpjson）。\n  const runtimeDisabledInProject = Array.isArray(globalConfigProject.disabledMcpServers)\n    ? globalConfigProject.disabledMcpServers\n    : [];\n\n  const mcp = [...mcpNames].sort().map((name) => {\n    const scopes = [];\n    if (localMcp[name]) scopes.push(\"local\");\n    if (projectMcp[name]) scopes.push(\"project\");\n    if (userMcp[name]) scopes.push(\"user\");\n    if (pluginMcp[name]) scopes.push(\"plugin\");\n    const deniedGlobally = globalDenied.some((e) => e && e.serverName === name);\n    // local > project > user > plugin 是 Claude Code 的生效顺序\n    const scope = scopes[0] || \"user\";\n    const pluginEntry = pluginMcp[name];\n    const config = localMcp[name] || projectMcp[name] || userMcp[name]\n      || (pluginEntry && pluginEntry.config) || null;\n    const projectState = getMcpState(projectLayer, name);\n    const globalState = deniedGlobally ? \"off\" : \"on\";\n    // 审批只对来自项目 .mcp.json 的定义有意义；user/local/plugin 来源不弹这个窗。\n    const approval = projectMcp[name] ? getMcpApproval(approvalLayer, name) : null;\n    const projectDenied = getMcpState(projectLayer, name) === \"off\";\n    const blocked = projectMcp[name]\n      ? mcpBlockReason({\n          globalDenied: deniedGlobally,\n          projectDenied,\n          approval,\n          trusted: workspaceTrusted,\n          runtimeDisabled: runtimeDisabledInProject.includes(name),\n        })\n      : mcpBlockReason({ globalDenied: deniedGlobally, projectDenied, approval: null });\n    return {\n      kind: \"mcp\",\n      id: name,\n      name,\n      scope,\n      scopes,\n      plugin: pluginEntry ? pluginEntry.plugin : null,\n      description: mcpDescription(config),\n      globalState,\n      projectState,\n      localState: getMcpState(local, name),\n      sharedState: getMcpState(shared, name),\n      canEnable: !deniedGlobally,\n      projectDefined: Boolean(projectMcp[name]),\n      approval,\n      allApproved: approvalLayer.enableAllProjectMcpServers === true,\n      // null = 会连上；其余是卡住的原因，界面要照实说出来。\n      blocked,\n      effectiveState: blocked ? \"off\" : effectiveState(projectState, \"on\"),\n    };\n  });\n\n  /* ---------------- skills ---------------- */\n\n  const skills = [];\n  skills.push(...listSkillDirs(path.join(CLAUDE_DIR, \"skills\"), \"personal\"));\n  skills.push(...listSkillDirs(path.join(ws, \".claude\", \"skills\"), \"project\"));\n\n  for (const [id, info] of Object.entries(installed)) {\n    if (!info.installPath) continue;\n    const at = id.lastIndexOf(\"@\");\n    const pluginName = at > 0 ? id.slice(0, at) : id;\n    skills.push(...listSkillDirs(path.join(info.installPath, \"skills\"), \"plugin\", pluginName));\n  }\n\n  const globalOverrides = globalSettings.skillOverrides || {};\n  const seen = new Map();\n  const skillRows = skills.map((s) => {\n    // 全局层同样是四态，压成 on/off 会让「仅名称」看起来像完整启用。\n    const globalState = Object.prototype.hasOwnProperty.call(globalOverrides, s.name)\n      ? getSkillState(globalSettings, s.name)\n      : \"on\";\n    const projectState = getSkillState(projectLayer, s.name);\n    const row = {\n      kind: \"skill\",\n      id: s.name,\n      name: s.name,\n      // 目录名与 frontmatter 不一致时，界面上要能看出文件在哪。\n      dirName: s.dirName,\n      source: s.source,\n      plugin: s.plugin,\n      description: s.description || \"\",\n      globalState,\n      projectState,\n      localState: getSkillState(local, s.name),\n      sharedState: getSkillState(shared, s.name),\n      effectiveState: effectiveState(projectState, globalState),\n      controllable: s.source !== \"plugin\",\n    };\n    const key = s.name;\n    if (!seen.has(key)) seen.set(key, []);\n    seen.get(key).push(s.source);\n    return row;\n  });\n\n  for (const row of skillRows) {\n    const sources = seen.get(row.name) || [];\n    row.shadowed = row.source === \"personal\" && sources.includes(\"project\");\n    if (row.controllable && sources.length > 1) {\n      row.effectiveSource = sources.includes(\"personal\") ? \"personal\" : \"project\";\n    } else if (!row.controllable) {\n      row.effectiveSource = \"plugin\";\n    } else {\n      row.effectiveSource = row.source;\n    }\n  }\n\n  /* ---------------- diagnostics ---------------- */\n\n  // 面板只列「当前存在的资源」，所以 local 里指向已消失资源的键会完全没有入口。\n  // 这里把它们找出来：stale 项可以一键清掉，其余只提示原因。\n  const diagnostics = [];\n  const seenDiag = new Set();\n  // 同名技能可能被多个来源列出（个人版与项目版、或多个插件共用 installPath），\n  // 诊断只该报一次。\n  const diag = (level, kind, id, name, message, fixable) => {\n    const key = level + \":\" + kind + \":\" + id;\n    if (seenDiag.has(key)) return;\n    seenDiag.add(key);\n    diagnostics.push({ level, kind, id, name, message, fixable: Boolean(fixable) });\n  };\n\n  // 配置文件坏了必须最优先报：这时列表里的一切都是「读不到」而不是「没设置」，\n  // 而且任何一次写入都会被拒绝（见 readForWrite）。\n  if (localRead.error) {\n    diag(\"error\", \"file\", PROJECT_SETTINGS_REL, \"settings.local.json\",\n      \"项目配置不是合法 JSON（\" + localRead.error + \"），面板不会写入，请先手动修复\", false);\n  }\n\n  const knownPlugins = new Set(plugins.map((p) => p.id));\n  for (const id of Object.keys(local.enabledPlugins || {})) {\n    if (!knownPlugins.has(id)) diag(\"stale\", \"plugin\", id, id, \"插件已不存在，本地仍保留开关\", true);\n  }\n  for (const p of plugins) {\n    if (!p.installed && p.globalState === \"on\") {\n      diag(\"warn\", \"plugin\", p.id, p.name, \"全局启用但本机未安装\", false);\n    }\n  }\n\n  const knownSkills = new Set(skillRows.map((r) => r.name));\n  for (const name of Object.keys(local.skillOverrides || {})) {\n    // 旧版本用目录名当键，遇到 frontmatter 改了 name 的技能就会留下一条\n    // Claude Code 根本不认的键；按残留报出来，用户才知道该清掉。\n    if (!knownSkills.has(name)) diag(\"stale\", \"skill\", name, name, \"技能已不存在，本地仍保留开关\", true);\n  }\n  for (const r of skillRows) {\n    const localTouched = Object.prototype.hasOwnProperty.call(local.skillOverrides || {}, r.name);\n    if (r.shadowed) diag(\"info\", \"skill\", r.id, r.name, \"项目版本被同名个人技能遮蔽\", false);\n    if (r.controllable === false && localTouched) {\n      diag(\"warn\", \"skill\", r.id, r.name, \"插件提供的技能不受本地开关控制\", false);\n    }\n  }\n\n  const knownMcp = new Set(mcpNames);\n  for (const entry of Array.isArray(local.deniedMcpServers) ? local.deniedMcpServers : []) {\n    if (entry && entry.serverName && !knownMcp.has(entry.serverName)) {\n      diag(\"stale\", \"mcp\", entry.serverName, entry.serverName, \"MCP 已不存在，本地仍保留禁用\", true);\n    }\n  }\n  for (const row of mcp) {\n    if (row.sharedState === \"off\") {\n      diag(\"warn\", \"mcp\", row.id, row.name, \"团队配置已禁用，本地无法解除\", false);\n    }\n    // 待审批是「看起来配了、其实没连」，比报错更难发现，必须单独提示。\n    if (row.approval === \"pending\") {\n      diag(\"warn\", \"mcp\", row.id, row.name, \"项目 .mcp.json 里定义但尚未批准，本次会话不会连接\", false);\n    }\n    // 批准了却没被信任，是比待审批更隐蔽的一种「假绿点」：文件里明明写着批准。\n    if (row.blocked === \"untrusted\") {\n      diag(\"warn\", \"mcp\", row.id, row.name,\n        \"已批准，但工作区尚未被信任，Claude Code 仍按待审批处理；在终端里运行一次 claude 并接受信任对话框\", false);\n    }\n    if (row.blocked === \"runtime-disabled\") {\n      diag(\"warn\", \"mcp\", row.id, row.name, \"在 /mcp 里被手动关闭了；要恢复请在 /mcp 里重新启用\", false);\n    }\n  }\n  if (!workspaceTrusted && mcp.some((r) => r.projectDefined)) {\n    // 一个工作区里可能有好几个 .mcp.json server，逐条说会刷屏，这里汇总一条。\n    diag(\"info\", \"workspace\", ws, \"工作区\",\n      \"本项目尚未被信任：.mcp.json 里 server 的批准不会生效（拒绝仍然生效）\", false);\n  }\n  // 审批名单和 deniedMcpServers 一样会留残留：.mcp.json 里删掉的 server\n  // 仍占着批准/拒绝名单，列表里看不到，重装同名 server 时会突然被自动拒绝。\n  const projectMcpNames = new Set(Object.keys(projectMcp));\n  for (const key of [\"enabledMcpjsonServers\", \"disabledMcpjsonServers\"]) {\n    for (const name of Array.isArray(local[key]) ? local[key] : []) {\n      if (!projectMcpNames.has(name)) {\n        diag(\"stale\", \"mcpApproval\", name, name,\n          \"项目 .mcp.json 里已没有这个 server，本地仍保留\" + (key === \"enabledMcpjsonServers\" ? \"批准\" : \"拒绝\") + \"记录\",\n          true);\n      }\n    }\n  }\n\n  return {\n    ok: true,\n    workspace: ws,\n    files: { local: localPath, shared: sharedPath },\n    pluginCount: plugins.length,\n    plugins,\n    mcp,\n    skills: skillRows,\n    diagnostics,\n    // 界面要拿它解释「为什么批准了还没连上」。\n    workspaceTrusted,\n  };\n}\n\n/* ---------------- 记忆文件（只读） ---------------- */\n\n// Claude Code 按工作区路径生成会话目录名：非字母数字一律变 -。\n// D:\\projects\\notes\\cc-wrapped → D--projects-notes-cc-wrapped\nfunction memorySlug(ws) {\n  return path.resolve(ws).replace(/[^a-zA-Z0-9]/g, \"-\");\n}\n\n/** 从 frontmatter / 一级标题里取展示用的标题与描述。只读文件开头。 */\nfunction readMemoryMeta(file) {\n  const base = path.basename(file, \".md\");\n  try {\n    const head = fs.readFileSync(file, \"utf8\").slice(0, 8192);\n    let description = \"\";\n    const fm = /^---\\r?\\n([\\s\\S]*?)\\r?\\n---/.exec(head);\n    if (fm) {\n      const line = /^description:\\s*(.+)$/m.exec(fm[1]);\n      if (line) description = line[1].trim().replace(/^[\"']|[\"']$/g, \"\");\n    }\n    const h1 = /^#\\s+(.+)$/m.exec(head);\n    return { title: h1 ? h1[1].trim() : base, description };\n  } catch {\n    return { title: base, description: \"\" };\n  }\n}\n\n/**\n * 收集当前工作区相关的全部记忆文件，只读不改。\n *\n * 三类来源：\n *   auto     ~/.claude/projects/<slug>/memory/*.md（Claude 自己维护）\n *   project  <ws>/CLAUDE.md、<ws>/.claude/CLAUDE.md，以及上级目录链上的 CLAUDE.md\n *   user     ~/.claude/CLAUDE.md\n *\n * 返回的 path 是绝对路径，随后 memoryRead 会重新收集一遍并只认这个白名单，\n * 所以外部无法借这个动作读任意文件。\n */\nfunction collectMemory(ws) {\n  const files = [];\n  const seen = new Set();\n\n  const push = (source, root, file) => {\n    const abs = path.resolve(file);\n    if (seen.has(abs)) return;\n    let st;\n    try {\n      st = fs.statSync(abs);\n    } catch {\n      return;\n    }\n    if (!st.isFile()) return;\n    seen.add(abs);\n    const meta = readMemoryMeta(abs);\n    // 展示路径：在 root 之内就相对 root，否则相对 HOME（避免三个同名\n    // CLAUDE.md 排在一起分不清是工作区里的还是全局的）。\n    let rel = path.relative(root, abs).replace(/\\\\/g, \"/\");\n    if (!rel || rel.startsWith(\"..\")) {\n      const fromHome = path.relative(HOME, abs).replace(/\\\\/g, \"/\");\n      // 配了 CLAUDE_CONFIG_DIR 时全局文件不在 HOME 下，相对路径会是一串 ..，\n      // 这时直接给绝对路径，用户复制去编辑器才打得开。\n      rel = fromHome.startsWith(\"..\") ? abs.replace(/\\\\/g, \"/\") : \"~/\" + fromHome;\n    }\n    files.push({\n      source,\n      name: path.basename(abs),\n      rel,\n      path: abs,\n      title: meta.title,\n      description: meta.description,\n      size: st.size,\n      mtime: st.mtimeMs,\n    });\n  };\n\n  // 项目记忆：Claude Code 会从工作区向上逐级读取 CLAUDE.md。\n  // 层级限死，避免磁盘根目录上的杂项被算进来。\n  let dir = path.resolve(ws);\n  for (let depth = 0; depth < 12; depth++) {\n    push(\"project\", dir, path.join(dir, \"CLAUDE.md\"));\n    push(\"project\", dir, path.join(dir, \".claude\", \"CLAUDE.md\"));\n    const parent = path.dirname(dir);\n    if (parent === dir) break;\n    dir = parent;\n  }\n  // 新版 Claude Code 的项目规则目录，存在就一并列出。\n  const rulesDir = path.join(path.resolve(ws), \".claude\", \"rules\");\n  try {\n    for (const entry of fs.readdirSync(rulesDir, { withFileTypes: true })) {\n      if (entry.isFile() && entry.name.endsWith(\".md\")) {\n        push(\"project\", path.resolve(ws), path.join(rulesDir, entry.name));\n      }\n    }\n  } catch {\n    // 没有 rules 目录是常态\n  }\n\n  push(\"user\", CLAUDE_DIR, path.join(CLAUDE_DIR, \"CLAUDE.md\"));\n\n  const autoDir = path.join(CLAUDE_DIR, \"projects\", memorySlug(ws), \"memory\");\n  try {\n    for (const entry of fs.readdirSync(autoDir, { withFileTypes: true })) {\n      if (entry.isFile() && entry.name.endsWith(\".md\")) {\n        push(\"auto\", autoDir, path.join(autoDir, entry.name));\n      }\n    }\n  } catch {\n    // 这个工作区还没有自动记忆，目录不存在是正常的\n  }\n\n  // 自动记忆里 MEMORY.md 是索引，排最前；其余按修改时间倒序。\n  const order = { auto: 0, project: 1, user: 2 };\n  files.sort((a, b) => {\n    if (order[a.source] !== order[b.source]) return order[a.source] - order[b.source];\n    if (a.source === \"auto\") {\n      if (a.name === \"MEMORY.md\") return -1;\n      if (b.name === \"MEMORY.md\") return 1;\n      return b.mtime - a.mtime;\n    }\n    return a.rel.localeCompare(b.rel);\n  });\n\n  return {\n    ok: true,\n    workspace: path.resolve(ws),\n    slug: memorySlug(ws),\n    autoDir,\n    autoExists: files.some((f) => f.source === \"auto\"),\n    files,\n  };\n}\n\nconst MEMORY_READ_LIMIT = 512 * 1024;\n\nfunction readMemory(ws, target) {\n  const list = collectMemory(ws);\n  const file = list.files.find((f) => f.path === path.resolve(String(target || \"\")));\n  if (!file) throw new Error(\"记忆文件不存在，或不在可读范围内\");\n  const raw = fs.readFileSync(file.path, \"utf8\");\n  // 字节数与列表里的 size 用同一口径（stat 的 size 就是 UTF-8 字节数）；\n  // 用 raw.length 会按 UTF-16 计数，中文文件在列表和正文里显示成两个数字。\n  const bytes = Buffer.byteLength(raw, \"utf8\");\n  const truncated = bytes > MEMORY_READ_LIMIT;\n  let content = raw;\n  if (truncated) {\n    // 按字符累加字节截断：直接切 Buffer 会把多字节字符拦腰截断，\n    // 末尾变成一个乱码替换符。\n    let used = 0;\n    let cut = 0;\n    for (const ch of raw) {\n      const size = Buffer.byteLength(ch, \"utf8\");\n      if (used + size > MEMORY_READ_LIMIT) break;\n      used += size;\n      cut += ch.length;\n    }\n    content = raw.slice(0, cut);\n  }\n  return {\n    ok: true,\n    file: {\n      source: file.source,\n      name: file.name,\n      rel: file.rel,\n      path: file.path,\n      title: file.title,\n      size: file.size,\n      truncated,\n      content,\n    },\n  };\n}\n\n/**\n * 诊断区的「清理残留」对所有类型都传 state=inherit，审批也一样：\n * inherit 在这里就是「把这两个名单里的这一条删掉」，等价于回到待审批。\n * 统一在这里转一次，清理路径就不用为审批开特例。\n */\nfunction approvalStateForCleanup(state) {\n  return state === \"inherit\" ? \"pending\" : state;\n}\n\nfunction set(ws, kind, id, state) {\n  const localPath = path.join(ws, PROJECT_SETTINGS_REL);\n  const current = readForWrite(localPath);\n  let next;\n  let effective;\n  if (kind === \"plugin\") next = setPluginState(current, id, state);\n  else if (kind === \"mcp\") next = setMcpState(current, id, state);\n  else if (kind === \"skill\") next = setSkillState(current, id, state);\n  else if (kind === \"mcpApproval\") {\n    const out = setMcpApproval(current, id, approvalStateForCleanup(state));\n    next = out.settings;\n    effective = out.effective;\n  } else throw new Error(\"未知类型：\" + kind);\n  writeJsonAtomic(localPath, next);\n  return { ok: true, file: localPath, settings: next, effective };\n}\n\n/** 一次写完多条：同类型共用一个文件，避免每行起一次子进程。 */\nfunction setMany(ws, opsJson) {\n  let ops;\n  try {\n    ops = JSON.parse(opsJson);\n  } catch {\n    throw new Error(\"批量操作的参数不是合法 JSON\");\n  }\n  if (!Array.isArray(ops) || ops.length === 0) throw new Error(\"批量操作为空\");\n  if (ops.length > 500) throw new Error(\"单次批量操作不能超过 500 项\");\n\n  const localPath = path.join(ws, PROJECT_SETTINGS_REL);\n  let next = readForWrite(localPath);\n  let applied = 0;\n  for (const op of ops) {\n    if (!op || typeof op !== \"object\") continue;\n    const { kind, id, state } = op;\n    if (kind === \"plugin\") next = setPluginState(next, id, state);\n    else if (kind === \"mcp\") next = setMcpState(next, id, state);\n    else if (kind === \"skill\") next = setSkillState(next, id, state);\n    else if (kind === \"mcpApproval\") {\n      next = setMcpApproval(next, id, approvalStateForCleanup(state)).settings;\n    }\n    else throw new Error(\"未知类型：\" + kind);\n    applied += 1;\n  }\n  writeJsonAtomic(localPath, next);\n  return { ok: true, file: localPath, applied, settings: next };\n}\n\n/* ---------------- MCP 连接自检（会真的启动 server） ---------------- */\n\n// scan 是「按配置推演会不会连上」，这里补的是「让 Claude Code 真的试一次」。\n// 两者会不一致，而这正是它存在的理由：推演讲不清的失败原因（命令不存在、\n// 启动即崩、握手超时）只有实际连一次才知道。\n//\n// 代价必须记住：**它真的会拉起 server 进程**，所以只能由用户手动触发，\n// 绝不能塞进刷新流程。\n/** server 名要交给 shell，先挡住能改变命令结构或越界的字符。 */\nfunction assertServerName(name) {\n  // 允许常见的 server 命名（含 scoped 包的 @ / : 与路径分隔），但不允许空白、\n  // 引号、分号、重定向、$ 和反引号——任何一个都能改写命令行。\n  if (typeof name !== \"string\" || !/^[A-Za-z0-9._:@/-]+$/.test(name)) {\n    throw new Error(\"server 名含有无法安全传给命令行的字符：\" + String(name));\n  }\n  // 单独的 . / .. 会被当成路径，虽然这里只是拼命令，仍一并挡掉。\n  if (name === \".\" || name === \"..\") throw new Error(\"server 名不合法：\" + name);\n}\n\n/** 把 `claude mcp get` 的输出翻成状态。纯函数，便于单测覆盖各分支。 */\nfunction parseProbeOutput(out) {\n  const lines = String(out || \"\").split(/\\r?\\n/);\n  const statusLine = lines.find((line) => /^\\s*Status:/.test(line)) || \"\";\n  const issueLine = lines.find((line) => /^\\s*Issue:/.test(line)) || \"\";\n  const detail = issueLine.replace(/^\\s*Issue:\\s*/, \"\").trim();\n\n  // 状态符号是 Claude Code 的输出契约；文字兜底一层，免得换了符号就全成 unknown。\n  let status = \"unknown\";\n  if (/^\\s*Status:\\s*✔/.test(statusLine) || /Connected/i.test(statusLine)) status = \"connected\";\n  else if (/^\\s*Status:\\s*✘/.test(statusLine) || /Failed to connect/i.test(statusLine)) status = \"failed\";\n  else if (/^\\s*Status:\\s*⏸/.test(statusLine) || /Pending approval/i.test(statusLine)) status = \"pending\";\n  else if (/^\\s*Status:\\s*⊘/.test(statusLine) || /Disabled for this project/i.test(statusLine)) status = \"disabled\";\n  // 整行都没有 Status 说明命令没跑起来（找不到 CLI 时就是这样）。\n  else if (!statusLine) status = \"no-cli\";\n\n  return { status, detail: detail || (status === \"no-cli\" ? \"找不到 claude 命令或输出无法解析\" : \"\") };\n}\n\nfunction probeMcp(ws, name) {\n  assertServerName(name);\n  const started = Date.now();\n  const r = spawnSync(\"claude mcp get \" + name, {\n    cwd: ws,\n    encoding: \"utf8\",\n    timeout: 60000,\n    windowsHide: true,\n    // Windows 上 claude 是 .cmd 包装，不起 shell 找不到可执行文件。\n    shell: true,\n  });\n  const elapsedMs = Date.now() - started;\n\n  if (r.error) {\n    const code = r.error.code || \"\";\n    if (code === \"ENOENT\") {\n      return { ok: true, name, status: \"no-cli\", detail: \"找不到 claude 命令\", elapsedMs };\n    }\n    if (code === \"ETIMEDOUT\") {\n      return { ok: true, name, status: \"timeout\", detail: \"60 秒内没有返回\", elapsedMs };\n    }\n    return { ok: true, name, status: \"error\", detail: String(r.error.message || code), elapsedMs };\n  }\n\n  const parsed = parseProbeOutput(String(r.stdout || \"\") + \"\\n\" + String(r.stderr || \"\"));\n  return { ok: true, name, status: parsed.status, detail: parsed.detail, elapsedMs };\n}\n\nfunction main() {\n  const argv = process.argv.slice(2);\n  const action = argv[0];\n  const ws = argv[1];\n  if (action === \"setMany\") {\n    if (!ws) throw new Error(\"用法：config-io.mjs setMany <workspace> <json>\");\n    if (!fs.existsSync(ws)) throw new Error(\"工作区不存在：\" + ws);\n    process.stdout.write(JSON.stringify(setMany(ws, argv[2] || \"[]\")));\n    return;\n  }\n  if (action === \"probe\") {\n    if (!ws) throw new Error(\"用法：config-io.mjs probe <workspace> <serverName>\");\n    if (!fs.existsSync(ws)) throw new Error(\"工作区不存在：\" + ws);\n    process.stdout.write(JSON.stringify(probeMcp(ws, argv[2])));\n    return;\n  }\n  const [, , kind, id, state] = argv;\n  if (!action || !ws) throw new Error(\"用法：config-io.mjs scan <workspace> | set <workspace> <kind> <id> <state> | memory <workspace> | memoryRead <workspace> <file> | probe <workspace> <serverName>\");\n  if (!fs.existsSync(ws)) throw new Error(\"工作区不存在：\" + ws);\n  let result = null;\n  if (action === \"scan\") result = scan(ws);\n  else if (action === \"set\") result = set(ws, kind, id, state);\n  else if (action === \"memory\") result = collectMemory(ws);\n  else if (action === \"memoryRead\") result = readMemory(ws, argv[2]);\n  if (!result) throw new Error(\"未知动作：\" + action);\n  process.stdout.write(JSON.stringify(result));\n}\n\ntry {\n  main();\n} catch (err) {\n  process.stdout.write(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));\n  process.exitCode = 1;\n}\n";
 
@@ -1797,21 +2498,17 @@ const CSS = `
 /* 只留列表时把它放宽一点：一行能放下完整文件名和日期。 */
 .wc-mem-grid.wc-mem-grid-listonly { grid-template-columns: minmax(0, 1fr); }
 .wc-mem-grid-listonly .wc-mem-list { max-width: 520px; }
-.wc-md-h1 { font-size: 16px; } .wc-md-h2 { font-size: 14px; } .wc-md-h3, .wc-md-h4, .wc-md-h5, .wc-md-h6 { font-size: 13px; }
-.wc-md-h1, .wc-md-h2, .wc-md-h3, .wc-md-h4, .wc-md-h5, .wc-md-h6 { margin: 14px 0 6px; font-weight: 600; }
-.wc-md-p { margin: 6px 0; }
-.wc-md-list { margin: 6px 0; padding-left: 20px; }
+/* 记忆正文的 Markdown 排版来自共用层。这个插件整页用中性 rgba 而非 token 体系，
+ * 所以色值直接给中性值；字号比报告正文小一档（记忆是辅助阅读）。 */
+${markdownCss("wc", {
+  border: "rgba(127,127,127,.3)",
+  raised: "rgba(127,127,127,.09)",
+  muted: "rgba(127,127,127,.85)",
+  accent: "#4c8dff",
+  fontSize: "12px",
+})}
 .wc-mem-md a { color: #4c8dff; text-decoration: none; }
 .wc-mem-md a:hover { text-decoration: underline; }
-.wc-md-quote { margin: 8px 0; padding: 2px 10px; border-left: 3px solid rgba(127,127,127,.3); opacity: .85; }
-.wc-md-hr { border: 0; border-top: 1px solid rgba(127,127,127,.2); margin: 12px 0; }
-.wc-md-code { padding: 1px 4px; border-radius: 4px; background: rgba(127,127,127,.14); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
-.wc-md-pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: rgba(127,127,127,.09); overflow-x: auto; }
-.wc-md-pre code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
-.wc-md-table-wrap { margin: 8px 0; overflow-x: auto; }
-.wc-md-table { border-collapse: collapse; font-size: 12px; }
-.wc-md-table th, .wc-md-table td { padding: 4px 8px; border: 1px solid rgba(127,127,127,.2); }
-.wc-md-table th { background: rgba(127,127,127,.07); font-weight: 600; }
 @media (max-width: 880px) {
   /* 上下堆叠时左分隔线没有任何意义，换成顶部细线。 */
   .wc-mem-grid { grid-template-columns: 1fr; }
@@ -1855,11 +2552,17 @@ const CSS = `
 .wc-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wc-meta { margin-top: 1px; font-size: 11px; opacity: .55; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wc-desc { margin-top: 2px; font-size: 11.5px; opacity: .68; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+/* 分段控件：结构与 ARIA 来自共用包 ccgui-plugin-shared/segmented，
+   类名固定 wc-seg / wc-seg-item，选中态是 is-on。
+   这里是**连体式**（overflow: hidden + 相邻分隔线），与其余三个插件的分离式不同——
+   本插件面板最窄，每项省掉左右内边距才能放下五档技能。形态差异是有意的，
+   所以共用层只统一结构与类名，样式仍归本文件。 */
 .wc-seg { display: flex; flex: none; border: 1px solid rgba(127,127,127,.26); border-radius: 7px; overflow: hidden; background: rgba(127,127,127,.05); }
-.wc-btn { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; }
-.wc-btn + .wc-btn { border-left: 1px solid rgba(127,127,127,.22); }
-.wc-btn.wc-on { background: rgba(79,140,255,.16); font-weight: 600; }
-.wc-btn:disabled { opacity: .38; cursor: default; }
+.wc-seg-item { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; }
+.wc-seg-item + .wc-seg-item { border-left: 1px solid rgba(127,127,127,.22); }
+.wc-seg-item.is-on { background: rgba(79,140,255,.16); font-weight: 600; }
+.wc-seg-item:disabled { opacity: .38; cursor: default; }
+.wc-seg-item:focus-visible { outline: 2px solid rgba(79,140,255,.55); outline-offset: -2px; }
 /* 侧栏窄：技能四态改成下拉，省下的宽度全给名字。
    结构与类名来自共用包 ccgui-plugin-shared/dropdown，类名固定 wc-dd-*；
    配色归本插件，沿用本文件通篇的 rgba(127,127,127,.x) 中性写法。 */
@@ -1888,6 +2591,8 @@ const CSS = `
 .wc-dd-item[aria-selected="true"] .wc-dd-check { opacity: 1; }
 .wc-dd-empty { padding: 6px 9px; font-size: 11.5px; opacity: .55; }
 .wc-seg-unknown { padding: 0; }
+/* 未知取值那格只有一个 span，不是按钮，分隔线规则不适用 */
+.wc-seg-unknown .wc-seg-item { display: inline-block; }
 /* 项目 .mcp.json 的审批：和「禁用」并排的第二根轴 */
 .wc-row-actions { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .wc-approval { display: flex; align-items: center; gap: 5px; }
@@ -1926,12 +2631,20 @@ const CSS = `
 .wc-stat { padding: 12px 14px; border: 1px solid rgba(127,127,127,.14); border-radius: 10px; background: rgba(127,127,127,.04); }
 .wc-stat-num { font-size: 22px; font-weight: 600; line-height: 1.2; }
 .wc-stat-label { margin-top: 2px; font-size: 12px; opacity: .6; }
-.wc-toast { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 10; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
-/* 与列表里的提示同一套中性色，不再用深色块和彩色描边。
- * 底色必须不透明：半透明会叠在下面的列表文字上，读不清。 */
-.wc-toast-line { padding: 8px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45; background: var(--color-background-primary-default, #232326); color: var(--color-text-primary, inherit); }
-.wc-toast-ok { color: var(--color-text-success, #2f9e44); }
-.wc-toast-err { color: var(--color-text-error-primary, #d9534f); }
+/* 操作反馈：盒子与两态来自共用层。原来底色兜底是 var(--color-background-primary-default, #232326)
+ * ——兜底值是深色，宿主不给 token 时浅色主题下就是一块黑底。共用层统一成中性值。 */
+${toastCss("wc", {
+  border: "rgba(127,127,127,.24)",
+  surface: "#ffffff",
+  darkSurface: "#17191c",
+  text: "inherit",
+  ok: "var(--color-text-success, #2f9e44)",
+  bad: "var(--color-text-error-primary, #d9534f)",
+  fontSize: "12px",
+  zIndex: "10",
+  names: { ok: "wc-toast-ok", err: "wc-toast-err" },
+})}
+/* 提示栈贴在面板底部，父容器是定位上下文。 */
 .wc-settings { padding: 4px 0; font-size: 13px; }
 .wc-check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .wc-check input { width: 15px; height: 15px; }
@@ -1974,29 +2687,28 @@ const CSS = `
 .wc-flow-arrow { font-size: 11px; opacity: .4; }
 .wc-flow-note { margin: 8px 0 0; font-size: 11.5px; line-height: 1.5; opacity: .62; }
 
-/* ---------- 反馈（共用 feedback-ui 的结构，这里只管外观） ---------- */
-.wc-section { margin-top: 22px; padding-top: 16px; border-top: 1px solid rgba(127,127,127,.16); }
-.wc-section-label h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
-.wc-section-label p { margin: 0 0 10px; font-size: 12px; opacity: .6; }
-.wc-feedback-text { width: 100%; min-height: 92px; resize: vertical; box-sizing: border-box; font: inherit; font-size: 13px; line-height: 1.6; padding: 8px 11px; border: 1px solid rgba(127,127,127,.22); border-radius: 9px; background: rgba(127,127,127,.04); color: inherit; }
-.wc-feedback-text:focus { outline: none; border-color: rgba(79,140,255,.5); }
-.wc-feedback-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 11.5px; opacity: .6; }
-.wc-feedback-count { font-variant-numeric: tabular-nums; }
-.wc-feedback-quota { text-align: right; }
-.wc-feedback-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.wc-feedback-issue { display: inline-flex; align-items: center; height: 32px; box-sizing: border-box; padding: 0 13px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; font-size: 12px; line-height: 1; text-decoration: none; }
-.wc-feedback-issue:hover { background: rgba(127,127,127,.06); }
-.wc-feedback-send { font: inherit; font-size: 12px; height: 32px; padding: 0 14px; border: 1px solid rgba(79,140,255,.45); border-radius: 8px; background: rgba(79,140,255,.14); color: inherit; cursor: pointer; }
-.wc-feedback-send:hover:not(:disabled) { background: rgba(79,140,255,.22); }
-.wc-feedback-send:disabled { opacity: .45; cursor: default; }
-.wc-feedback-sent { border-color: rgba(55,178,77,.55); background: transparent; color: #37b24d; opacity: 1; cursor: default; }
-.wc-feedback-status { margin: 10px 0 0; font-size: 12px; }
-.wc-feedback-status.is-ok { color: #37b24d; font-weight: 500; }
-.wc-feedback-status.is-bad { color: #e03131; }
-.wc-fb-hint { font-size: 11.5px; opacity: .55; }
-.wc-fb-muted { opacity: .5; }
-.wc-fb-link { margin-left: 6px; padding: 0; border: 0; background: none; font: inherit; font-size: 11.5px; color: #4c8dff; text-decoration: underline; cursor: pointer; }
-.wc-fb-link:disabled { opacity: .5; cursor: not-allowed; }
+/* ---------- 反馈（行为来自 feedback-ui，外观来自共用视觉层 feedback-style） ----------
+ * 原来这里手抄了 20 行：圆角 9px、按钮 32px、字号 12px，和别的插件都对不上
+ * （工作志 34px、每日热点 36px、斜杠面板 26px）。现在尺寸与交互统一由
+ * feedbackCss 生成，这里只映射色值。 */
+${feedbackCss("wc", {
+  border: "rgba(127,127,127,.22)",
+  // 外框卡片。本插件整页跟随宿主、反馈区外面没有别的卡片垫底，
+  // 所以卡片自己深浅各给一个值（与 gt / wl / lc 同色），六张卡片才一致。
+  // 只写白底会在深色宿主下变成一块白板；只写半透明灰则会和另外三个插件分叉。
+  card: "#ffffff",
+  cardDark: "#17191c",
+  // 输入框与卡片同底（透明，由卡片出底色）。
+  surface: "transparent",
+  raised: "rgba(127,127,127,.08)",
+  text: "inherit",
+  muted: "rgba(127,127,127,.8)",
+  accent: "#4c8dff",
+  ok: "#37b24d",
+  bad: "#e03131",
+  radius: "7px",
+})}
+.wc-fb-hint { font-size: 12px; opacity: .6; }
 `;
 
 export default function activate(ctx) {
@@ -2311,7 +3023,7 @@ export default function activate(ctx) {
 
   function Toast({ note, error }) {
     if (!note && !error) return null;
-    return h("div", { className: "wc-toast" },
+    return h("div", { className: "wc-toast wc-toast--panel" },
       error ? h("div", { className: "wc-toast-line wc-toast-err" }, error) : null,
       note ? h("div", { className: "wc-toast-line wc-toast-ok" }, note) : null
     );
@@ -2566,6 +3278,8 @@ export default function activate(ctx) {
    * 按值禁用（isDisabled 回调）、选项 tooltip（"仅名称 / 仅手动"不看说明判断不了）。
    */
   const SkillSelect = createDropdown(() => ctx.react, { prefix: "wc" });
+  /** 分段控件。与 SkillSelect 同一位置创建：两者都依赖 activate 之后才有的 ctx.react。 */
+  const Segmented = createSegmented(() => ctx.react, { prefix: "wc" });
 
   function Seg({ row, compact }) {
     const team = teamTouched(row);
@@ -2599,7 +3313,7 @@ export default function activate(ctx) {
     // 不认识的取值只展示，不给按钮——任何点击都会覆盖掉原有设置。
     if (row.kind === "skill" && active === "unknown") {
       return h("div", { className: "wc-seg wc-seg-unknown" },
-        h("span", { className: "wc-btn wc-on", title: SKILL_TIP.unknown }, "其它取值")
+        h("span", { className: "wc-seg-item is-on", title: SKILL_TIP.unknown }, "其它取值")
       );
     }
     const disabledFor = (value) =>
@@ -2635,23 +3349,22 @@ export default function activate(ctx) {
         },
       });
     }
-    return h("div", { className: "wc-seg" },
-      opts.map(([label, value]) =>
-        h("button", {
-          key: value,
-          type: "button",
-          className: "wc-btn" + (active === value ? " wc-on" : ""),
-          disabled: disabledFor(value),
-          title: value === "on" && !row.allowOn
-            ? "当前无法启用"
-            : value === "inherit" ? followTitle : (SKILL_TIP[value] || undefined),
-          onClick: () => {
-            if (row.busy || active === value) return;
-            void apply(row, value);
-          },
-        }, label)
-      )
-    );
+    return h(Segmented, {
+      ariaLabel: "本层设置",
+      value: active,
+      onChange: (value) => {
+        if (row.busy || active === value) return;
+        void apply(row, value);
+      },
+      isDisabled: (option) => disabledFor(option.value),
+      options: opts.map(([label, value]) => ({
+        value,
+        label,
+        title: value === "on" && !row.allowOn
+          ? "当前无法启用"
+          : value === "inherit" ? followTitle : (SKILL_TIP[value] || undefined),
+      })),
+    });
   }
 
   function effectiveLabel(row) {
@@ -3059,14 +3772,12 @@ export default function activate(ctx) {
           h("div", { className: "wc-mem-md wc-md" }, renderMarkdown(h, current.content || "", { prefix: "wc" }))
         );
 
-    const modeBtn = (key, label, disabled, title) => h("button", {
-      type: "button",
-      className: "wc-btn" + (mode === key ? " wc-on" : ""),
-      disabled: disabled,
-      title: title,
-      "aria-pressed": mode === key ? "true" : "false",
-      onClick: () => pickMode(key),
-    }, label);
+    const modeBtn = (key, label, disabled, title) => ({
+      value: key,
+      label,
+      disabled: Boolean(disabled),
+      title,
+    });
 
     const showList = mode !== "body";
     const showBody = mode !== "list";
@@ -3077,11 +3788,20 @@ export default function activate(ctx) {
           mem ? files.length + " 个记忆文件 · 只读" : "记忆文件 · 只读"),
         h("span", { className: "wc-mem-dir", title: mem ? mem.autoDir : undefined },
           mem ? mem.slug : "读取中…"),
-        h("div", { className: "wc-seg wc-mem-modes", role: "group", "aria-label": "显示方式" },
-          modeBtn("split", "分栏", !mem, "列表和正文各占一半"),
-          modeBtn("list", "仅列表", !mem, "只显示文件列表，正文让出宽度"),
-          modeBtn("body", "仅正文", !mem || !current, "只显示正文，文件列表让出宽度")
-        ),
+        h(Segmented, {
+          className: "wc-mem-modes",
+          ariaLabel: "显示方式",
+          value: mode,
+          onChange: pickMode,
+          // 记忆页是三选一但允许「再点一次回到分栏」：pickMode 里点当前项会切回 split。
+          // 共用层默认不重发 onChange，这里必须显式打开。
+          allowReselect: true,
+          options: [
+            modeBtn("split", "分栏", !mem, "列表和正文各占一半"),
+            modeBtn("list", "仅列表", !mem, "只显示文件列表，正文让出宽度"),
+            modeBtn("body", "仅正文", !mem || !current, "只显示正文，文件列表让出宽度"),
+          ],
+        }),
         h("button", {
           type: "button",
           className: "wc-refresh",
@@ -3131,13 +3851,14 @@ export default function activate(ctx) {
       variant: "section",
       rows: 5,
       classes: {
-        input: "wc-feedback-text",
-        primaryBtn: "wc-feedback-send",
-        secondaryBtn: "wc-feedback-issue",
+        // 样式全部来自 wc-feedback-*（共用视觉层生成）；这里只补一条说明文字。
+        input: "",
+        primaryBtn: "",
+        secondaryBtn: "",
         hint: "wc-fb-hint",
-        note: "wc-feedback-status",
-        linkBtn: "wc-fb-link",
-        muted: "wc-fb-muted",
+        note: "",
+        linkBtn: "",
+        muted: "",
       },
     });
   }

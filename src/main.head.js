@@ -147,21 +147,17 @@ const CSS = `
 /* 只留列表时把它放宽一点：一行能放下完整文件名和日期。 */
 .wc-mem-grid.wc-mem-grid-listonly { grid-template-columns: minmax(0, 1fr); }
 .wc-mem-grid-listonly .wc-mem-list { max-width: 520px; }
-.wc-md-h1 { font-size: 16px; } .wc-md-h2 { font-size: 14px; } .wc-md-h3, .wc-md-h4, .wc-md-h5, .wc-md-h6 { font-size: 13px; }
-.wc-md-h1, .wc-md-h2, .wc-md-h3, .wc-md-h4, .wc-md-h5, .wc-md-h6 { margin: 14px 0 6px; font-weight: 600; }
-.wc-md-p { margin: 6px 0; }
-.wc-md-list { margin: 6px 0; padding-left: 20px; }
+/* 记忆正文的 Markdown 排版来自共用层。这个插件整页用中性 rgba 而非 token 体系，
+ * 所以色值直接给中性值；字号比报告正文小一档（记忆是辅助阅读）。 */
+${markdownCss("wc", {
+  border: "rgba(127,127,127,.3)",
+  raised: "rgba(127,127,127,.09)",
+  muted: "rgba(127,127,127,.85)",
+  accent: "#4c8dff",
+  fontSize: "12px",
+})}
 .wc-mem-md a { color: #4c8dff; text-decoration: none; }
 .wc-mem-md a:hover { text-decoration: underline; }
-.wc-md-quote { margin: 8px 0; padding: 2px 10px; border-left: 3px solid rgba(127,127,127,.3); opacity: .85; }
-.wc-md-hr { border: 0; border-top: 1px solid rgba(127,127,127,.2); margin: 12px 0; }
-.wc-md-code { padding: 1px 4px; border-radius: 4px; background: rgba(127,127,127,.14); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
-.wc-md-pre { margin: 8px 0; padding: 10px 12px; border-radius: 8px; background: rgba(127,127,127,.09); overflow-x: auto; }
-.wc-md-pre code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 11.5px; }
-.wc-md-table-wrap { margin: 8px 0; overflow-x: auto; }
-.wc-md-table { border-collapse: collapse; font-size: 12px; }
-.wc-md-table th, .wc-md-table td { padding: 4px 8px; border: 1px solid rgba(127,127,127,.2); }
-.wc-md-table th { background: rgba(127,127,127,.07); font-weight: 600; }
 @media (max-width: 880px) {
   /* 上下堆叠时左分隔线没有任何意义，换成顶部细线。 */
   .wc-mem-grid { grid-template-columns: 1fr; }
@@ -205,11 +201,17 @@ const CSS = `
 .wc-name { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wc-meta { margin-top: 1px; font-size: 11px; opacity: .55; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wc-desc { margin-top: 2px; font-size: 11.5px; opacity: .68; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; word-break: break-word; }
+/* 分段控件：结构与 ARIA 来自共用包 ccgui-plugin-shared/segmented，
+   类名固定 wc-seg / wc-seg-item，选中态是 is-on。
+   这里是**连体式**（overflow: hidden + 相邻分隔线），与其余三个插件的分离式不同——
+   本插件面板最窄，每项省掉左右内边距才能放下五档技能。形态差异是有意的，
+   所以共用层只统一结构与类名，样式仍归本文件。 */
 .wc-seg { display: flex; flex: none; border: 1px solid rgba(127,127,127,.26); border-radius: 7px; overflow: hidden; background: rgba(127,127,127,.05); }
-.wc-btn { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; }
-.wc-btn + .wc-btn { border-left: 1px solid rgba(127,127,127,.22); }
-.wc-btn.wc-on { background: rgba(79,140,255,.16); font-weight: 600; }
-.wc-btn:disabled { opacity: .38; cursor: default; }
+.wc-seg-item { font: inherit; font-size: 12px; padding: 5px 10px; border: 0; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; }
+.wc-seg-item + .wc-seg-item { border-left: 1px solid rgba(127,127,127,.22); }
+.wc-seg-item.is-on { background: rgba(79,140,255,.16); font-weight: 600; }
+.wc-seg-item:disabled { opacity: .38; cursor: default; }
+.wc-seg-item:focus-visible { outline: 2px solid rgba(79,140,255,.55); outline-offset: -2px; }
 /* 侧栏窄：技能四态改成下拉，省下的宽度全给名字。
    结构与类名来自共用包 ccgui-plugin-shared/dropdown，类名固定 wc-dd-*；
    配色归本插件，沿用本文件通篇的 rgba(127,127,127,.x) 中性写法。 */
@@ -238,6 +240,8 @@ const CSS = `
 .wc-dd-item[aria-selected="true"] .wc-dd-check { opacity: 1; }
 .wc-dd-empty { padding: 6px 9px; font-size: 11.5px; opacity: .55; }
 .wc-seg-unknown { padding: 0; }
+/* 未知取值那格只有一个 span，不是按钮，分隔线规则不适用 */
+.wc-seg-unknown .wc-seg-item { display: inline-block; }
 /* 项目 .mcp.json 的审批：和「禁用」并排的第二根轴 */
 .wc-row-actions { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
 .wc-approval { display: flex; align-items: center; gap: 5px; }
@@ -276,12 +280,20 @@ const CSS = `
 .wc-stat { padding: 12px 14px; border: 1px solid rgba(127,127,127,.14); border-radius: 10px; background: rgba(127,127,127,.04); }
 .wc-stat-num { font-size: 22px; font-weight: 600; line-height: 1.2; }
 .wc-stat-label { margin-top: 2px; font-size: 12px; opacity: .6; }
-.wc-toast { position: absolute; left: 12px; right: 12px; bottom: 12px; z-index: 10; display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
-/* 与列表里的提示同一套中性色，不再用深色块和彩色描边。
- * 底色必须不透明：半透明会叠在下面的列表文字上，读不清。 */
-.wc-toast-line { padding: 8px 12px; border-radius: 8px; font-size: 12px; line-height: 1.45; background: var(--color-background-primary-default, #232326); color: var(--color-text-primary, inherit); }
-.wc-toast-ok { color: var(--color-text-success, #2f9e44); }
-.wc-toast-err { color: var(--color-text-error-primary, #d9534f); }
+/* 操作反馈：盒子与两态来自共用层。原来底色兜底是 var(--color-background-primary-default, #232326)
+ * ——兜底值是深色，宿主不给 token 时浅色主题下就是一块黑底。共用层统一成中性值。 */
+${toastCss("wc", {
+  border: "rgba(127,127,127,.24)",
+  surface: "#ffffff",
+  darkSurface: "#17191c",
+  text: "inherit",
+  ok: "var(--color-text-success, #2f9e44)",
+  bad: "var(--color-text-error-primary, #d9534f)",
+  fontSize: "12px",
+  zIndex: "10",
+  names: { ok: "wc-toast-ok", err: "wc-toast-err" },
+})}
+/* 提示栈贴在面板底部，父容器是定位上下文。 */
 .wc-settings { padding: 4px 0; font-size: 13px; }
 .wc-check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .wc-check input { width: 15px; height: 15px; }
@@ -324,29 +336,28 @@ const CSS = `
 .wc-flow-arrow { font-size: 11px; opacity: .4; }
 .wc-flow-note { margin: 8px 0 0; font-size: 11.5px; line-height: 1.5; opacity: .62; }
 
-/* ---------- 反馈（共用 feedback-ui 的结构，这里只管外观） ---------- */
-.wc-section { margin-top: 22px; padding-top: 16px; border-top: 1px solid rgba(127,127,127,.16); }
-.wc-section-label h2 { margin: 0 0 4px; font-size: 13px; font-weight: 600; }
-.wc-section-label p { margin: 0 0 10px; font-size: 12px; opacity: .6; }
-.wc-feedback-text { width: 100%; min-height: 92px; resize: vertical; box-sizing: border-box; font: inherit; font-size: 13px; line-height: 1.6; padding: 8px 11px; border: 1px solid rgba(127,127,127,.22); border-radius: 9px; background: rgba(127,127,127,.04); color: inherit; }
-.wc-feedback-text:focus { outline: none; border-color: rgba(79,140,255,.5); }
-.wc-feedback-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 6px; font-size: 11.5px; opacity: .6; }
-.wc-feedback-count { font-variant-numeric: tabular-nums; }
-.wc-feedback-quota { text-align: right; }
-.wc-feedback-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
-.wc-feedback-issue { display: inline-flex; align-items: center; height: 32px; box-sizing: border-box; padding: 0 13px; border: 1px solid rgba(127,127,127,.22); border-radius: 8px; background: transparent; color: inherit; font-size: 12px; line-height: 1; text-decoration: none; }
-.wc-feedback-issue:hover { background: rgba(127,127,127,.06); }
-.wc-feedback-send { font: inherit; font-size: 12px; height: 32px; padding: 0 14px; border: 1px solid rgba(79,140,255,.45); border-radius: 8px; background: rgba(79,140,255,.14); color: inherit; cursor: pointer; }
-.wc-feedback-send:hover:not(:disabled) { background: rgba(79,140,255,.22); }
-.wc-feedback-send:disabled { opacity: .45; cursor: default; }
-.wc-feedback-sent { border-color: rgba(55,178,77,.55); background: transparent; color: #37b24d; opacity: 1; cursor: default; }
-.wc-feedback-status { margin: 10px 0 0; font-size: 12px; }
-.wc-feedback-status.is-ok { color: #37b24d; font-weight: 500; }
-.wc-feedback-status.is-bad { color: #e03131; }
-.wc-fb-hint { font-size: 11.5px; opacity: .55; }
-.wc-fb-muted { opacity: .5; }
-.wc-fb-link { margin-left: 6px; padding: 0; border: 0; background: none; font: inherit; font-size: 11.5px; color: #4c8dff; text-decoration: underline; cursor: pointer; }
-.wc-fb-link:disabled { opacity: .5; cursor: not-allowed; }
+/* ---------- 反馈（行为来自 feedback-ui，外观来自共用视觉层 feedback-style） ----------
+ * 原来这里手抄了 20 行：圆角 9px、按钮 32px、字号 12px，和别的插件都对不上
+ * （工作志 34px、每日热点 36px、斜杠面板 26px）。现在尺寸与交互统一由
+ * feedbackCss 生成，这里只映射色值。 */
+${feedbackCss("wc", {
+  border: "rgba(127,127,127,.22)",
+  // 外框卡片。本插件整页跟随宿主、反馈区外面没有别的卡片垫底，
+  // 所以卡片自己深浅各给一个值（与 gt / wl / lc 同色），六张卡片才一致。
+  // 只写白底会在深色宿主下变成一块白板；只写半透明灰则会和另外三个插件分叉。
+  card: "#ffffff",
+  cardDark: "#17191c",
+  // 输入框与卡片同底（透明，由卡片出底色）。
+  surface: "transparent",
+  raised: "rgba(127,127,127,.08)",
+  text: "inherit",
+  muted: "rgba(127,127,127,.8)",
+  accent: "#4c8dff",
+  ok: "#37b24d",
+  bad: "#e03131",
+  radius: "7px",
+})}
+.wc-fb-hint { font-size: 12px; opacity: .6; }
 `;
 
 export default function activate(ctx) {
@@ -661,7 +672,7 @@ export default function activate(ctx) {
 
   function Toast({ note, error }) {
     if (!note && !error) return null;
-    return h("div", { className: "wc-toast" },
+    return h("div", { className: "wc-toast wc-toast--panel" },
       error ? h("div", { className: "wc-toast-line wc-toast-err" }, error) : null,
       note ? h("div", { className: "wc-toast-line wc-toast-ok" }, note) : null
     );
@@ -916,6 +927,8 @@ export default function activate(ctx) {
    * 按值禁用（isDisabled 回调）、选项 tooltip（"仅名称 / 仅手动"不看说明判断不了）。
    */
   const SkillSelect = createDropdown(() => ctx.react, { prefix: "wc" });
+  /** 分段控件。与 SkillSelect 同一位置创建：两者都依赖 activate 之后才有的 ctx.react。 */
+  const Segmented = createSegmented(() => ctx.react, { prefix: "wc" });
 
   function Seg({ row, compact }) {
     const team = teamTouched(row);
@@ -949,7 +962,7 @@ export default function activate(ctx) {
     // 不认识的取值只展示，不给按钮——任何点击都会覆盖掉原有设置。
     if (row.kind === "skill" && active === "unknown") {
       return h("div", { className: "wc-seg wc-seg-unknown" },
-        h("span", { className: "wc-btn wc-on", title: SKILL_TIP.unknown }, "其它取值")
+        h("span", { className: "wc-seg-item is-on", title: SKILL_TIP.unknown }, "其它取值")
       );
     }
     const disabledFor = (value) =>
@@ -985,23 +998,22 @@ export default function activate(ctx) {
         },
       });
     }
-    return h("div", { className: "wc-seg" },
-      opts.map(([label, value]) =>
-        h("button", {
-          key: value,
-          type: "button",
-          className: "wc-btn" + (active === value ? " wc-on" : ""),
-          disabled: disabledFor(value),
-          title: value === "on" && !row.allowOn
-            ? "当前无法启用"
-            : value === "inherit" ? followTitle : (SKILL_TIP[value] || undefined),
-          onClick: () => {
-            if (row.busy || active === value) return;
-            void apply(row, value);
-          },
-        }, label)
-      )
-    );
+    return h(Segmented, {
+      ariaLabel: "本层设置",
+      value: active,
+      onChange: (value) => {
+        if (row.busy || active === value) return;
+        void apply(row, value);
+      },
+      isDisabled: (option) => disabledFor(option.value),
+      options: opts.map(([label, value]) => ({
+        value,
+        label,
+        title: value === "on" && !row.allowOn
+          ? "当前无法启用"
+          : value === "inherit" ? followTitle : (SKILL_TIP[value] || undefined),
+      })),
+    });
   }
 
   function effectiveLabel(row) {
@@ -1409,14 +1421,12 @@ export default function activate(ctx) {
           h("div", { className: "wc-mem-md wc-md" }, renderMarkdown(h, current.content || "", { prefix: "wc" }))
         );
 
-    const modeBtn = (key, label, disabled, title) => h("button", {
-      type: "button",
-      className: "wc-btn" + (mode === key ? " wc-on" : ""),
-      disabled: disabled,
-      title: title,
-      "aria-pressed": mode === key ? "true" : "false",
-      onClick: () => pickMode(key),
-    }, label);
+    const modeBtn = (key, label, disabled, title) => ({
+      value: key,
+      label,
+      disabled: Boolean(disabled),
+      title,
+    });
 
     const showList = mode !== "body";
     const showBody = mode !== "list";
@@ -1427,11 +1437,20 @@ export default function activate(ctx) {
           mem ? files.length + " 个记忆文件 · 只读" : "记忆文件 · 只读"),
         h("span", { className: "wc-mem-dir", title: mem ? mem.autoDir : undefined },
           mem ? mem.slug : "读取中…"),
-        h("div", { className: "wc-seg wc-mem-modes", role: "group", "aria-label": "显示方式" },
-          modeBtn("split", "分栏", !mem, "列表和正文各占一半"),
-          modeBtn("list", "仅列表", !mem, "只显示文件列表，正文让出宽度"),
-          modeBtn("body", "仅正文", !mem || !current, "只显示正文，文件列表让出宽度")
-        ),
+        h(Segmented, {
+          className: "wc-mem-modes",
+          ariaLabel: "显示方式",
+          value: mode,
+          onChange: pickMode,
+          // 记忆页是三选一但允许「再点一次回到分栏」：pickMode 里点当前项会切回 split。
+          // 共用层默认不重发 onChange，这里必须显式打开。
+          allowReselect: true,
+          options: [
+            modeBtn("split", "分栏", !mem, "列表和正文各占一半"),
+            modeBtn("list", "仅列表", !mem, "只显示文件列表，正文让出宽度"),
+            modeBtn("body", "仅正文", !mem || !current, "只显示正文，文件列表让出宽度"),
+          ],
+        }),
         h("button", {
           type: "button",
           className: "wc-refresh",
@@ -1481,13 +1500,14 @@ export default function activate(ctx) {
       variant: "section",
       rows: 5,
       classes: {
-        input: "wc-feedback-text",
-        primaryBtn: "wc-feedback-send",
-        secondaryBtn: "wc-feedback-issue",
+        // 样式全部来自 wc-feedback-*（共用视觉层生成）；这里只补一条说明文字。
+        input: "",
+        primaryBtn: "",
+        secondaryBtn: "",
         hint: "wc-fb-hint",
-        note: "wc-feedback-status",
-        linkBtn: "wc-fb-link",
-        muted: "wc-fb-muted",
+        note: "",
+        linkBtn: "",
+        muted: "",
       },
     });
   }
