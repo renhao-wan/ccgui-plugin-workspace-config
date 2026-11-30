@@ -20,6 +20,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { rowKey as modelRowKey } from "../src/lib/model.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.join(HERE, "..");
@@ -38,7 +39,26 @@ fs.mkdirSync(path.join(ws, ".claude", "skills", "project-skill"), { recursive: t
 // 目录名只是回落。用目录名当键写 skillOverrides，Claude Code 不会认。
 fs.mkdirSync(path.join(ws, ".claude", "skills", "dir-name-mismatch"), { recursive: true });
 fs.mkdirSync(path.join(pluginDir, "skills", "alpha-skill"), { recursive: true });
+fs.mkdirSync(path.join(pluginDir, "commands"), { recursive: true });
 fs.mkdirSync(path.join(claude, "plugins"), { recursive: true });
+
+// 命令（旧式 .claude/commands/*.md）：名字由路径推出，子目录用 : 连接。
+fs.mkdirSync(path.join(ws, ".claude", "commands", "frontend"), { recursive: true });
+fs.mkdirSync(path.join(claude, "commands"), { recursive: true });
+// 嵌套 .claude：monorepo 里子项目自带技能与命令，官方支持但旧版扫描漏了。
+const nestedClaude = path.join(ws, "apps", "web", ".claude");
+fs.mkdirSync(path.join(nestedClaude, "skills", "webkit"), { recursive: true });
+fs.mkdirSync(path.join(nestedClaude, "commands"), { recursive: true });
+// node_modules 里的 .claude 必须被跳过，否则每个仓库都要白扫上万次。
+fs.mkdirSync(path.join(ws, "node_modules", "pkg", ".claude", "skills", "ghost"), { recursive: true });
+// 两个子项目各有同名 deploy.md / deploy 技能：同名的 command 与 skill 共用一个
+// skillOverrides 键，同名命令之间则会撞行 key，两条都要能区分开。
+const appA = path.join(ws, "apps", "a", ".claude");
+const appB = path.join(ws, "apps", "b", ".claude");
+fs.mkdirSync(path.join(appA, "commands"), { recursive: true });
+fs.mkdirSync(path.join(appB, "commands"), { recursive: true });
+fs.mkdirSync(path.join(appA, "skills", "deploy"), { recursive: true });
+fs.mkdirSync(path.join(appB, "skills", "deploy"), { recursive: true });
 
 fs.writeFileSync(path.join(claude, "skills", "personal-skill", "SKILL.md"), "---\nname: personal-skill\n---\n");
 fs.writeFileSync(path.join(ws, ".claude", "skills", "project-skill", "SKILL.md"), "---\nname: project-skill\n---\n");
@@ -47,6 +67,17 @@ fs.writeFileSync(
   "---\nname: real-skill-name\ndescription: 目录名与 name 不一致\n---\n",
 );
 fs.writeFileSync(path.join(pluginDir, "skills", "alpha-skill", "SKILL.md"), "---\nname: alpha-skill\n---\n");
+fs.writeFileSync(path.join(ws, ".claude", "commands", "release.md"), "---\ndescription: 发布流程\n---\n");
+fs.writeFileSync(path.join(ws, ".claude", "commands", "frontend", "component.md"), "---\ndescription: 生成组件\n---\n");
+fs.writeFileSync(path.join(claude, "commands", "personal-cmd.md"), "---\ndescription: 个人命令\n---\n");
+fs.writeFileSync(path.join(pluginDir, "commands", "alpha-cmd.md"), "---\ndescription: 插件命令\n---\n");
+fs.writeFileSync(path.join(nestedClaude, "skills", "webkit", "SKILL.md"), "---\nname: webkit\ndescription: 嵌套技能\n---\n");
+fs.writeFileSync(path.join(nestedClaude, "commands", "nested-cmd.md"), "---\ndescription: 嵌套命令\n---\n");
+fs.writeFileSync(path.join(ws, "node_modules", "pkg", ".claude", "skills", "ghost", "SKILL.md"), "---\nname: ghost\n---\n");
+fs.writeFileSync(path.join(appA, "commands", "deploy.md"), "---\ndescription: a 项目部署\n---\n");
+fs.writeFileSync(path.join(appB, "commands", "deploy.md"), "---\ndescription: b 项目部署\n---\n");
+fs.writeFileSync(path.join(appA, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: a 项目技能\n---\n");
+fs.writeFileSync(path.join(appB, "skills", "deploy", "SKILL.md"), "---\nname: deploy\ndescription: b 项目技能\n---\n");
 
 const globalSettings = {
   enabledPlugins: { "alpha@market": true, "beta@market": false },
@@ -145,6 +176,75 @@ assert.equal(skillByName("alpha-skill").plugin, "alpha");
 assert.ok(skills.some((s) => s.name === "real-skill-name"), "技能名应取 frontmatter 的 name");
 assert.equal(skills.some((s) => s.name === "dir-name-mismatch"), false, "目录名不该当技能名");
 assert.equal(skillByName("real-skill-name").dirName, "dir-name-mismatch", "行里要带上目录名以便定位");
+
+// 嵌套 .claude/skills：官方支持子目录里的技能，旧扫描只认根目录。
+assert.ok(skills.some((s) => s.name === "webkit"), "嵌套子目录里的技能也要列出来");
+assert.equal(skillByName("webkit").source, "project");
+assert.equal(skillByName("webkit").rel, "apps/web/.claude/skills/webkit/SKILL.md", "要能用相对路径定位");
+// node_modules 里的 .claude 是别人的包，不能当成项目资源。
+assert.equal(skills.some((s) => s.name === "ghost"), false, "node_modules 下的技能不该被扫进来");
+// 个人技能在 ~/.claude 下，不在工作区内：rel 必须为空。
+// 跨盘符时 path.relative 会返回绝对路径，界面上会变成一条 `C:/Users/...` 的假相对路径。
+assert.equal(skillByName("personal-skill").rel, "", "个人技能的 rel 应为空，不能显示成工作区内相对路径");
+
+/* ------------------------------------------------------------ commands */
+
+const commands = first.commands;
+const cmdByName = (name) => commands.find((c) => c.name === name);
+// 命令名来自路径：文件名去扩展名，子目录用 : 连接，与 Claude Code 的 `/frontend:component` 一致。
+assert.ok(cmdByName("release"), "根目录命令应列出");
+assert.ok(cmdByName("frontend:component"), "子目录命令要拼成冒号形式");
+assert.equal(cmdByName("frontend:component").rel, ".claude/commands/frontend/component.md");
+assert.equal(cmdByName("release").description, "发布流程");
+assert.equal(cmdByName("release").source, "project");
+assert.equal(cmdByName("personal-cmd").source, "personal");
+assert.equal(cmdByName("alpha-cmd").source, "plugin");
+assert.equal(cmdByName("alpha-cmd").controllable, false, "插件命令只能随插件关闭");
+// 嵌套 .claude 里的命令同样要扫到。
+assert.ok(cmdByName("nested-cmd"), "嵌套子目录里的命令也要列出来");
+assert.equal(cmdByName("nested-cmd").source, "project");
+// 命令默认启用，没有本地覆盖。
+assert.equal(cmdByName("release").localState, "inherit");
+assert.equal(cmdByName("release").effectiveState, "on");
+
+// 两个子项目各有一个同名 deploy 命令：名字相同（都写 skillOverrides.deploy），
+// 但相对路径不同。界面的行 key 依赖 rel 区分，两者必须都保留、且能定位到文件。
+{
+  const deploys = commands.filter((c) => c.name === "deploy");
+  assert.equal(deploys.length, 2, "apps/a 与 apps/b 的 deploy 应各列一行");
+  const rels = deploys.map((c) => c.rel).sort();
+  assert.deepEqual(rels, ["apps/a/.claude/commands/deploy.md", "apps/b/.claude/commands/deploy.md"],
+    "同名命令要靠相对路径区分");
+  // 同名技能同理：两行必须带各自的子项目路径，否则界面上完全一样。
+  const deploySkills = skills.filter((s) => s.name === "deploy");
+  assert.equal(deploySkills.length, 2, "apps/a 与 apps/b 的 deploy 技能应各列一行");
+  assert.deepEqual(deploySkills.map((s) => s.rel).sort(),
+    ["apps/a/.claude/skills/deploy/SKILL.md", "apps/b/.claude/skills/deploy/SKILL.md"],
+    "嵌套技能要能按相对路径定位");
+}
+
+// 同名命令与技能共用一个 skillOverrides 键 → 诊断必须给出一条 info。
+{
+  const shared = first.diagnostics.filter((d) => d.name === "deploy" && d.level === "info");
+  assert.equal(shared.length, 1, "同名命令与技能应有一条「共用开关」的 info 诊断");
+  assert.match(shared[0].message, /共用/, "诊断文案要说明共用同一个开关");
+}
+
+// 插件提供的命令被本地覆盖 → 给 warn，且与技能的同类诊断合并成一条（不因入口不同分裂）。
+{
+  const localFile = path.join(ws, ".claude", "settings.local.json");
+  fs.writeFileSync(localFile, JSON.stringify({ skillOverrides: { "alpha-cmd": "off" } }, null, 2));
+  const locked = run(["scan", ws]).diagnostics
+    .filter((d) => d.name === "alpha-cmd" && d.level === "warn");
+  assert.equal(locked.length, 1, "插件命令被本地覆盖要有一条 warn");
+  assert.match(locked[0].message, /不受本地开关控制/);
+  fs.rmSync(localFile, { force: true });
+}
+
+// 命令与技能共用一个 skillOverrides 键：写入后两边读到的都是同一个值。
+run(["set", ws, "command", "release", "off"]);
+assert.equal(run(["scan", ws]).commands.find((c) => c.name === "release").localState, "off");
+run(["set", ws, "command", "release", "inherit"]);
 
 /* ------------------------------------------------------------ set */
 
@@ -820,6 +920,8 @@ fs.writeFileSync(localPath, JSON.stringify({
   const host = { path: "" };
   // 捕获注入的样式，用来断言 Toast 的底色与原生控件的替身。
   let capturedCss = "";
+  // 让 fake bridge 把 stdout 弄脏（BOM + 告警行），验证解析层能容忍。
+  let dirtyStdout = false;
   const ctx = {
     react: R.api,
     pluginId: MANIFEST.id,
@@ -835,8 +937,21 @@ fs.writeFileSync(localPath, JSON.stringify({
       async delete(k) { delete this._data[k]; },
     },
     documentStorage: {
-      async readText() { return null; },
-      async writeTextAtomic() { return { version: "1" }; },
+      // 结果回传走文件（runner 也是往这个目录写），所以替身要真读写磁盘，
+      // 不能返空——否则 --out 模式下的结果永远读不到。
+      async readText(rel) {
+        const file = path.join(path.dirname(script), rel);
+        try { return { content: fs.readFileSync(file, "utf8"), version: "1" }; } catch { return null; }
+      },
+      async writeTextAtomic(rel, text) {
+        const file = path.join(path.dirname(script), rel);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, text, "utf8");
+        return { version: "1" };
+      },
+      async remove(rel) {
+        try { fs.rmSync(path.join(path.dirname(script), rel), { force: true }); } catch { /* ignore */ }
+      },
       async getLocation() { return { kind: "data", path: path.dirname(script) }; },
     },
     bridge: {
@@ -846,6 +961,17 @@ fs.writeFileSync(localPath, JSON.stringify({
           return { status: 200, body: JSON.stringify({ remaining: 1, dailyLimit: 1, fallbackRemaining: 2 }) };
         }
         const out = execFileSync(process.execPath, [script, ...args.args.slice(1)], { env, encoding: "utf8" });
+        // 模拟宿主对 stdout 的两种破坏：
+        //   dirty  —— 前面混进告警行、开头带 BOM（小结果也可能中招）；
+        //   corrupt——大输出被截成一段语法合法但语义错乱的 JSON（MatrixHub 的真实表现：
+        //             workspace 的值变成了 files.local 的路径）。文件回传必须不受影响。
+        if (dirtyStdout === "corrupt") {
+          const broken = out.length > 400
+            ? out.slice(0, 24) + out.slice(60, 400)
+            : "{\"ok\":true,\"work";
+          return { code: 0, stdout: broken, stderr: "" };
+        }
+        if (dirtyStdout) return { code: 0, stdout: "﻿(node:1) Warning: x\n" + out, stderr: "" };
         return { code: 0, stdout: out, stderr: "" };
       },
     },
@@ -906,6 +1032,44 @@ fs.writeFileSync(localPath, JSON.stringify({
   assert.ok(!/跟随全局/.test(panelText), "团队层有值时仍显示「跟随全局」会误导");
   assert.match(panelText, /诊断/, "右侧面板没有提示诊断入口");
 
+  // 宿主 exec 的 stdout 不可靠，两种坏法都要能扛住：
+  //   1. 前面混进 node 告警行、开头带 BOM；
+  //   2. 大输出被截成一段语法合法但语义错乱的 JSON（MatrixHub 的真实表现）。
+  // 结果改走文件回传正是为了第 2 种；只要文件完好，界面就必须照常出数据。
+  for (const mode of [true, "corrupt"]) {
+    dirtyStdout = mode;
+    // 同一工作区不会触发重新扫描（store.ws 已相同，effect 直接短路），
+    // 必须切到另一个工作区再切回来，才会真的再走一次 exec。
+    const otherWs = path.join(tmp, "clean-ws");
+    fs.mkdirSync(otherWs, { recursive: true });
+    tree = R.renderFresh(Panel, { workspacePath: otherWs }, { effects: true });
+    for (let i = 0; i < 20; i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      tree = R.renderKeep(Panel, { workspacePath: otherWs });
+    }
+    tree = R.renderFresh(Panel, { workspacePath: ws }, { effects: true });
+    // 等的是「显示的工作区真的换成了 ws」——只看有没有行会被上一个工作区的
+    // 残留数据立刻满足，等于没等新扫描。
+    const onTarget = () => textOf(tree).includes("工作区：" + ws);
+    for (let i = 0; i < 40; i++) {
+      if (onTarget() || /配置脚本没有返回有效结果/.test(textOf(tree))) break;
+      await new Promise((r) => setTimeout(r, 50));
+      tree = R.renderKeep(Panel, { workspacePath: ws });
+    }
+    const dirtyText = textOf(tree);
+    const label = mode === "corrupt" ? "stdout 被截断/错乱" : "stdout 带 BOM/告警行";
+    assert.equal(/配置脚本没有返回有效结果/.test(dirtyText), false,
+      label + "时不该报「没有返回有效结果」（" + dirtyText.slice(0, 160) + "）");
+    assert.ok(byClassAll(tree, "wc-row").length > 0, label + "时仍应解析出资源");
+  }
+  dirtyStdout = false;
+  tree = R.renderFresh(Panel, { workspacePath: ws }, { effects: true });
+  for (let i = 0; i < 40; i++) {
+    if (byClassAll(tree, "wc-empty").length === 0 && byClassAll(tree, "wc-row").length > 0) break;
+    await new Promise((r) => setTimeout(r, 50));
+    tree = R.renderKeep(Panel, { workspacePath: ws });
+  }
+
   // 切页签要回到顶部：停在上一类的滚动位置会让人以为「点了没反应」。
   // 假 React 不绑真实 DOM，只能把 ref.current 换成一个能记 scrollTop 的对象，
   // 再触发一次依赖变化，验证 effect 真的把它归零。
@@ -918,11 +1082,28 @@ fs.writeFileSync(localPath, JSON.stringify({
     scrollRefObj.current = { scrollTop: 999 };
     const tabButtons = byClassAll(tree, "wc-tab");
     assert.ok(tabButtons.length >= 2, "页内页签数量不足，无法验证切换归顶");
+    // 条数必须是独立的子节点：侧栏窄了要靠容器查询单独隐藏它，
+    // 拼进按钮文案里就只能整段截成省略号。
+    for (const tab of tabButtons) {
+      const count = byClassAll(tab, "wc-tab-count")[0];
+      assert.ok(count, "页签缺少独立的条数节点");
+      assert.match(textOf(count), /^（\d+）$/, "条数节点文案应形如（11）");
+      assert.match(String(tab.props.title || ""), /（\d+）$/,
+        "条数会被窄侧栏隐藏，按钮 title 必须带上它");
+    }
+    // 容器查询挂在 tabbar 上，不能挂页面根：根里有 position:fixed 的全屏遮罩，
+    // 加 container-type 会把它变成包含块，遮罩就只盖住侧栏。
+    assert.match(capturedCss, /\.wc-tabbar[^{]*\{[^}]*container-type:\s*inline-size/,
+      "tabbar 缺少 container-type，窄侧栏无法收起条数");
+    assert.equal(/\.wc-root[^{]*\{[^}]*container-type/.test(capturedCss), false,
+      "container-type 不能挂在页面根上");
+    assert.match(capturedCss, /@container\s*\(max-width:\s*310px\)[^{]*\{[^}]*\.wc-tab-count[^}]*display:\s*none/,
+      "缺少窄侧栏隐藏条数的容器查询");
     tabButtons[1].props.onClick();
     tree = R.renderKeep(Panel, { workspacePath: ws });
     const refAfter = byClassAll(tree, "wc-scroll")[0].props.ref;
     assert.equal(refAfter.current.scrollTop, 0, "切换页内页签后没有回到顶部");
-    assert.ok(byClassAll(tree, "wc-tab").length === 3, "切换页签后页签条不完整");
+    assert.ok(byClassAll(tree, "wc-tab").length === 4, "切换页签后页签条不完整（插件/MCP/技能/命令）");
 
     // 侧栏宽度不够摆五档：技能要用下拉，且当前值要落在 name-only 上。
     byClassAll(tree, "wc-tab")[2].props.onClick();
@@ -1012,9 +1193,9 @@ fs.writeFileSync(localPath, JSON.stringify({
       continue;
     }
     // 顶部区默认收起，诊断块本来就不渲染，所以不能靠 wc-diag 判断扫描是否落地。
-    // 收起态的概览 chips 会在有诊断时显示「诊断 N」，用它作为统一判据。
-    if (byClassAll(centerTree, "wc-center-layout").length > 0
-      && !/诊断/.test(textOf(centerTree))) break;
+    // 判据只要求「布局已出现」：是否报诊断取决于 fixture（同名命令+技能就会报一条 info），
+    // 拿「文案里没有诊断」当判据会让带诊断的 fixture 永远等不到。
+    if (byClassAll(centerTree, "wc-center-layout").length > 0) break;
     await new Promise((r) => setTimeout(r, 50));
     centerTree = R.renderKeep(Center, {});
   }
@@ -1022,8 +1203,8 @@ fs.writeFileSync(localPath, JSON.stringify({
   // 左导航 + 右详情：一次只渲染一类，不会三块列表同时出现。
   assert.equal(byClassAll(centerTree, "wc-center-layout").length, 1, "中央页签没有左导航布局");
   assert.equal(byClassAll(centerTree, "wc-nav").length, 1, "中央页签没有左侧导航");
-  // 三类开关 + 记忆：记忆是只读浏览，但同样挂在左侧导航上。
-  assert.equal(byClassAll(centerTree, "wc-nav-item").length, 4, "左侧导航应有三个类别加记忆");
+  // 四个开关类别 + 记忆：记忆是只读浏览，但同样挂在左侧导航上。
+  assert.equal(byClassAll(centerTree, "wc-nav-item").length, 5, "左侧导航应有四个类别加记忆");
   assert.equal(byClassAll(centerTree, "wc-detail").length, 1, "中央页签没有右侧详情区");
   assert.equal(byClassAll(centerTree, "wc-col").length, 0, "三列布局应已移除");
   assert.equal(byClassAll(centerTree, "wc-grid").length, 0, "三列网格应已移除");
@@ -1038,11 +1219,53 @@ fs.writeFileSync(localPath, JSON.stringify({
   assert.match(navText, /插件/, "导航缺少插件项");
   assert.match(navText, /MCP/, "导航缺少 MCP 项");
   assert.match(navText, /技能/, "导航缺少技能项");
-  assert.equal(byClassAll(centerTree, "wc-nav-num").length, 4, "四个导航项都要有数量");
+  assert.match(navText, /命令/, "导航缺少命令项");
+  assert.equal(byClassAll(centerTree, "wc-nav-num").length, 5, "五个导航项都要有数量");
   assert.ok(byClassAll(centerTree, "wc-nav-badge").length >= 1, "有本地覆盖时导航应显示覆盖数徽标");
   assert.ok(!centerText.includes("undefined"), "中央页签文案里出现了 undefined");
-  // 诊断为空时，文案里也不该出现「诊断」。
-  assert.ok(!/诊断/.test(centerText), "没有诊断项时不该出现诊断字样");
+  // 诊断块只在有诊断项时渲染。fixture 里 apps/a、apps/b 各有一个 deploy，
+  // 同名命令与技能同时在，因此必然产生一条 info——这里断言收起态 chips 如实报出；
+  // 「无诊断时整块不渲染」由 Diagnostics 的 `list.length === 0` 归 null 保证。
+  assert.match(centerText, /诊断/, "有诊断项时收起态应显示「诊断 N」提示");
+
+  // 「命令」是独立类别（不是混进技能）：点左导航切过去，只显示命令文件。
+  {
+    const cmdNav = byClassAll(centerTree, "wc-nav-item").find((n) => textOf(n).startsWith("命令"));
+    assert.ok(cmdNav, "左侧导航缺少命令类别");
+    cmdNav.props.onClick();
+    centerTree = R.renderKeep(Center, {});
+    const cmdDetail = byClassAll(centerTree, "wc-detail")[0];
+    const cmdText = textOf(cmdDetail);
+    // 命令名由路径推导，子目录用冒号：与 Claude Code 的 /frontend:component 一致。
+    assert.ok(cmdText.includes("release"), "命令类别缺少 release");
+    assert.ok(cmdText.includes("frontend:component"), "子目录命令应拼成冒号形式显示");
+    assert.ok(cmdText.includes(".claude/commands/frontend/component.md"), "命令行要能看出文件在哪");
+    // 命令同样是四态：默认跟随，控件出现。
+    const cmdRow = byClassAll(centerTree, "wc-row").find((n) => textOf(n).includes("release"));
+    assert.ok(cmdRow, "命令类别里没有 release 行");
+    assert.ok(byClassAll(cmdRow, "wc-seg").length > 0 || byClassAll(cmdRow, "wc-dd-trigger").length > 0,
+      "命令行没有渲染可见性控件");
+    // 插件命令只读：不能单独关。
+    const pluginCmd = byClassAll(centerTree, "wc-row").find((n) => textOf(n).includes("alpha-cmd"));
+    if (pluginCmd) assert.ok(textOf(pluginCmd).includes("随插件"), "插件命令应标注由插件控制");
+    // 两个子项目各有一个 deploy 命令：名字相同，界面上必须靠相对路径区分开。
+    const deployRows = byClassAll(centerTree, "wc-row").filter((n) => textOf(n).includes("deploy"));
+    assert.equal(deployRows.length, 2, "apps/a 与 apps/b 的 deploy 应各渲染一行");
+    assert.ok(deployRows.some((n) => textOf(n).includes("apps/a/.claude/commands/deploy.md")),
+      "a 子项目的命令行要标出文件路径");
+    assert.ok(deployRows.some((n) => textOf(n).includes("apps/b/.claude/commands/deploy.md")),
+      "b 子项目的命令要标出文件路径");
+    // 行 key 必须互不相同，否则 React 会复用节点、两个开关串状态。
+    // 直接用 src/lib/model.mjs 的 rowKey —— UI 用的也是它；在这里手抄一遍算法
+    // 会变成「测试和实现各改各的」的假绿。
+    const deployData = (run(["scan", ws]).commands || []).filter((c) => c.name === "deploy");
+    const rowKeys = deployData.map((r) => modelRowKey(r));
+    assert.equal(new Set(rowKeys).size, rowKeys.length,
+      "同名命令的行 key 必须互不相同，实际：" + JSON.stringify(rowKeys));
+    // 切回插件类别，后面几条断言仍按原来的类别走。
+    byClassAll(centerTree, "wc-nav-item").find((n) => textOf(n).startsWith("插件")).props.onClick();
+    centerTree = R.renderKeep(Center, {});
+  }
   // 默认收起：列表优先，首屏只有一条带概览 chips 的标题行，
   // 统计卡片与搜索框都不渲染，想筛选再点开。
   assert.equal(byClassAll(centerTree, "wc-stats").length, 0, "默认应处于收起态，不该显示统计卡片");
@@ -1059,6 +1282,19 @@ fs.writeFileSync(localPath, JSON.stringify({
   byClassAll(centerTree, "wc-icon-btn")[0].props.onClick();
   centerTree = R.renderKeep(Center, {});
   assert.equal(byClassAll(centerTree, "wc-stats").length, 1, "点开收起按钮后应显示统计卡片");
+  // 统计卡片必须覆盖全部四类：类别多了却漏掉命令，用户就看不到命令的总数。
+  {
+    const statsText = textOf(byClassAll(centerTree, "wc-stats")[0]);
+    assert.equal(byClassAll(centerTree, "wc-stat").length, 4, "应有插件/MCP/技能/命令四张统计卡");
+    for (const word of ["插件", "MCP", "技能", "命令"]) {
+      assert.ok(statsText.includes(word), "统计区缺少「" + word + "」");
+    }
+    // 列数不能写死成 3：四张卡挤在三列里会有一张掉到第二行、只占 1/3 宽。
+    const statsRule = (capturedCss.match(/\.wc-stats\s*\{[^}]*\}/) || [""])[0];
+    assert.equal(/repeat\(\s*3\s*,/.test(statsRule), false,
+      "统计网格不能写死三列，类别会继续增加");
+    assert.match(statsRule, /auto-fit|auto-fill/, "统计网格应按类别数自动铺列");
+  }
   // 切类别：右侧详情跟着换，搜索词被清空
   const navItems = byClassAll(centerTree, "wc-nav-item");
   const skillIdx = navItems.findIndex((n) => textOf(n).includes("技能"));
@@ -1084,6 +1320,16 @@ fs.writeFileSync(localPath, JSON.stringify({
     const btns = byClassAll(skillRow, "wc-seg-item");
     assert.equal(btns.length, 5, "技能应当有五档（跟随 + 四态）");
     assert.match(textOf(skillRow), /仅名称/);
+    // 嵌套子项目里的技能：apps/a 与 apps/b 各有一个 deploy，只显示目录名时
+    // 两行文字完全一样、无从分辨；行上必须带相对路径。
+    const nestedSkillRows = byClassAll(detailAfter, "wc-row")
+      .filter((n) => textOf(n).includes("deploy"));
+    assert.equal(nestedSkillRows.length, 2, "apps/a 与 apps/b 的 deploy 技能应各渲染一行");
+    const nestedText = nestedSkillRows.map((n) => textOf(n)).join("\n");
+    assert.ok(nestedText.includes("apps/a/.claude/skills/deploy/SKILL.md"),
+      "a 子项目的技能行要标出文件路径");
+    assert.ok(nestedText.includes("apps/b/.claude/skills/deploy/SKILL.md"),
+      "b 子项目的技能行要标出文件路径");
     const onBtn = btns.find((b) => textOf(b) === "仅名称");
     assert.ok(onBtn.props.className.includes("is-on"), "name-only 应处于选中态");
     const enableBtn = btns.find((b) => textOf(b) === "启用");
@@ -1177,9 +1423,23 @@ fs.writeFileSync(localPath, JSON.stringify({
   assert.ok(byClassAll(centerTree, "wc-flow").length > 0, "点击行没有展开生效链路");
   assert.match(textOf(centerTree), /团队配置/, "生效链路里没有团队配置这一层");
 
-  // 诊断一切正常时整块不该出现：占一行只会挤列表。
-  // 这一段的 fixture 覆盖都是有效的（alpha@market 仍存在），所以 diagnostics 为空。
-  assert.equal(byClassAll(centerTree, "wc-diag").length, 0, "没有诊断项时不该渲染诊断块");
+  // 诊断块只在有诊断项时渲染：占一行空回执只会挤列表。
+  // 主 fixture 里 apps/a、apps/b 各有一个 deploy（同名命令 + 技能），必然有一条 info，
+  // 所以这里断言「有项时必须渲染」；「空集合不渲染」由 Diagnostics 的
+  // `list.length === 0` 直接返回 null 保证，并在下面用一个全新工作区单独验。
+  assert.ok(byClassAll(centerTree, "wc-diag").length >= 1, "有诊断项时应渲染诊断块");
+  {
+    // 全新工作区（没有任何 settings.local.json）：不该有任何诊断，也不该有项目资源。
+    // 用独立目录名——`empty-ws` 在前面「空文件应能正常写入」那组已被写过 skillOverrides。
+    const cleanWs = path.join(tmp, "clean-ws");
+    fs.mkdirSync(cleanWs, { recursive: true });
+    const clean = run(["scan", cleanWs]);
+    assert.equal(clean.ok, true, "空工作区扫描应成功");
+    assert.equal((clean.diagnostics || []).length, 0,
+      "全新工作区不该有诊断，实际：" + JSON.stringify(clean.diagnostics));
+    assert.equal((clean.commands || []).every((c) => c.source !== "project"), true,
+      "空工作区不该有 project 来源的命令");
+  }
 
   // 工作区未信任：proj-one 的审批结果确实写着「已批准」，但界面上必须同时
   // 说出「工作区未信任」，否则就是一个骗人的绿点。测完改回已信任。
@@ -1250,7 +1510,7 @@ fs.writeFileSync(localPath, JSON.stringify({
   assert.match(chips, /覆盖/, "有本地覆盖时收起态应显示覆盖数");
   assert.equal(ctx.storage._data["workspace-config.settings.v1"]?.headCollapsed, true, "收起状态没有持久化");
   // 收起后列表照常可用
-  assert.ok(byClassAll(centerTree, "wc-nav-item").length === 4, "收起后左侧导航应完整保留");
+  assert.ok(byClassAll(centerTree, "wc-nav-item").length === 5, "收起后左侧导航应完整保留");
   assert.ok(byClassAll(centerTree, "wc-row").length > 0, "收起后列表应照常渲染");
   byClassAll(centerTree, "wc-icon-btn")[0].props.onClick();
   centerTree = R.renderKeep(Center, {});
@@ -1281,7 +1541,7 @@ fs.writeFileSync(localPath, JSON.stringify({
     centerTree = R.renderKeep(Center, {});
   }
   assert.ok(
-    byClassAll(centerTree, "wc-nav-item")[3].props.className.includes("wc-on"),
+    byClassAll(centerTree, "wc-nav-item").find((n) => textOf(n).includes("记忆")).props.className.includes("wc-on"),
     "切到记忆后导航项没有高亮",
   );
   assert.equal(byClassAll(centerTree, "wc-row").length, 0, "记忆页不该混进开关列表");
@@ -1387,7 +1647,7 @@ fs.writeFileSync(localPath, JSON.stringify({
     "导航收起状态没有持久化");
   // 窄栏必须仍能切类别：收起后还能点「MCP」直接切过去。
   const railItems = byClassAll(centerTree, "wc-rail-item");
-  assert.equal(railItems.length, 4, "窄栏应有三个类别加记忆，收起不等于把导航弄丢");
+  assert.equal(railItems.length, 5, "窄栏应有四个类别加记忆，收起不等于把导航弄丢");
   const railMcp = railItems.find((n) => textOf(n) === "MCP");
   assert.ok(railMcp, "窄栏缺少 MCP 类别");
   railMcp.props.onClick();
@@ -1418,7 +1678,7 @@ fs.writeFileSync(localPath, JSON.stringify({
     return typeof c === "string" && c.split(/\s+/).includes("wc-tabs");
   });
   assert.equal(tabsInScroll.length, 0, "页内页签还在滚动容器里，会和列表一起滚走");
-  assert.ok(byClassAll(tree, "wc-tab").length === 3, "右侧面板没有渲染出三个页内页签");
+  assert.ok(byClassAll(tree, "wc-tab").length === 4, "右侧面板没有渲染出四个页内页签");
 
   // 设置页：勾选后应写入 storage；下方还要渲染出反馈区。
   const Settings = registered.settings.component;

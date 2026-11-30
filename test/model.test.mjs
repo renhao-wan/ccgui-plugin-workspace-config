@@ -10,6 +10,9 @@ import {
   getMcpApproval,
   setMcpApproval,
   mcpBlockReason,
+  commandNameFromRel,
+  rowKey,
+  parseOutput,
   overrideCount,
   effectiveState,
   prune,
@@ -195,6 +198,64 @@ test("effectiveState：项目态优先，inherit 回落全局", () => {
   assert.equal(effectiveState("off", "on"), "off");
   assert.equal(effectiveState("inherit", "off"), "off");
   assert.equal(effectiveState("inherit", undefined), "unknown");
+});
+
+test("命令名由路径推导：文件名去扩展名，子目录用冒号", () => {
+  assert.equal(commandNameFromRel("release.md"), "release");
+  // 嵌套子目录是 Claude Code 的命名空间形式，2.1.319 实测确认键名就是这个。
+  assert.equal(commandNameFromRel("frontend/component.md"), "frontend:component");
+  assert.equal(commandNameFromRel("a/b/deep.md"), "a:b:deep");
+  // Windows 风格的反斜杠也要归一。
+  assert.equal(commandNameFromRel("frontend\\component.md"), "frontend:component");
+  // 扩展名大小写不敏感，非 .md 的尾部也不该被切掉中间的点。
+  assert.equal(commandNameFromRel("deploy.MD"), "deploy");
+  assert.equal(commandNameFromRel("v1.2/ship.md"), "v1.2:ship");
+});
+
+test("命令与技能共用 skillOverrides：写入同一键", () => {
+  // 命令只是入口不同，底层写入函数与技能一致。
+  const off = setSkillState({}, "frontend:component", "off");
+  assert.deepEqual(off.skillOverrides, { "frontend:component": "off" });
+  // 带冒号的键必须原样保留，不能被拆开或改写成路径。
+  const scan = getSkillState(off, "frontend:component");
+  assert.equal(scan, "off");
+  assert.deepEqual(setSkillState(off, "frontend:component", "inherit"), {});
+});
+
+test("rowKey：同名命令/技能在不同子项目里必须得到不同的 key", () => {
+  // apps/a 与 apps/b 各有一个 deploy.md：kind/id/source 全同，只有 rel 不同。
+  // 漏了 rel 会让 React 复用节点，两行的开关状态会串。
+  const a = { kind: "command", id: "deploy", source: "project", rel: "apps/a/.claude/commands/deploy.md" };
+  const b = { kind: "command", id: "deploy", source: "project", rel: "apps/b/.claude/commands/deploy.md" };
+  assert.notEqual(rowKey(a), rowKey(b));
+  // 同一行重复调用要稳定（effect/重渲染不能换 key）。
+  assert.equal(rowKey(a), rowKey({ ...a }));
+  // 个人/插件来源没有 rel，退回绝对路径，避免与工作区内的同名项撞车。
+  const personal = { kind: "command", id: "deploy", source: "personal", path: "C:/Users/u/.claude/commands/deploy.md" };
+  const project = { kind: "command", id: "deploy", source: "project", path: "/ws/.claude/commands/deploy.md" };
+  assert.notEqual(rowKey(personal), rowKey(project));
+});
+
+test("parseOutput：容忍 BOM、告警行与末尾杂项，只认那条 JSON", () => {
+  // 干净输出。
+  assert.deepEqual(parseOutput('{"ok":true}'), { ok: true });
+  // Windows 下带 BOM：整段 JSON.parse 会失败，这正是界面上报
+  // 「配置脚本没有返回有效结果」却没有任何附加信息的一类成因。
+  assert.deepEqual(parseOutput("﻿" + '{"ok":true}'), { ok: true });
+  // 前面混进一行 node 告警：只解析整段会失败，要能挑出最后那条。
+  assert.deepEqual(parseOutput('(node:1) ExperimentalWarning: something\n{"ok":true,"n":1}'),
+    { ok: true, n: 1 });
+  // 结果的下一行还有杂项（比如执行器追加的提示）。
+  assert.deepEqual(parseOutput('{"ok":true}\nDone in 1.2s'), { ok: true });
+  // 前后都给点和 JSON 无关的行。
+  assert.deepEqual(parseOutput('warn\n{"ok":true}\ntrailing'), { ok: true });
+  // 空输出、坏 JSON、数组都不算有效结果。
+  assert.equal(parseOutput(""), null);
+  assert.equal(parseOutput("not json"), null);
+  assert.equal(parseOutput("[1,2,3]"), null);
+  assert.equal(parseOutput("null"), null);
+  // 多行时取最后一条能解析的对象（脚本约定结果在最后）。
+  assert.deepEqual(parseOutput('{"old":1}\n{"ok":true}'), { ok: true });
 });
 
 test("prune 不修改入参", () => {

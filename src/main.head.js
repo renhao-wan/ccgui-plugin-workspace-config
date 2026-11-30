@@ -15,6 +15,9 @@
 const PLUGIN_ID = "workspace-config";
 const TAB_KEY = "workspace-config";
 const SCRIPT_REL = "runtime/config-io.mjs";
+// 子进程把结果写到这里，UI 再从文件读。走 stdout 会在体积大时被宿主破坏。
+// 文件名末尾会拼序号与时间戳，避免并发调用互相覆盖。
+const RESULT_PREFIX = "runtime/result-";
 const SETTINGS_KEY = "workspace-config.settings.v1";
 const IO_TIMEOUT_MS = 20000;
 const SCAN_TIMEOUT_MS = 30000;
@@ -196,12 +199,26 @@ ${markdownCss("wc", {
 .wc-sec { margin: 14px 0; }
 .wc-sec-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0 0 6px 2px; }
 .wc-sec-head h3 { margin: 0; font-size: 12px; font-weight: 600; opacity: .7; }
-.wc-tabbar { flex: none; padding: 10px 12px 0; }
+/* 容器查询挂在 tabbar 上而不是页面根：根上有一个 position:fixed 的全屏遮罩
+   （.wc-dd-scrim），加 container-type 会把它变成包含块，遮罩就只盖住侧栏了。 */
+.wc-tabbar { flex: none; padding: 10px 12px 0; container-type: inline-size; }
 .wc-tabbar .wc-tabs { margin: 0; }
 .wc-tabs { display: flex; gap: 4px; margin: 0 0 10px; padding: 3px; background: rgba(127,127,127,.06); border-radius: 9px; }
 .wc-compact .wc-tabs { margin: 0; }
 .wc-tab { flex: 1; min-width: 0; font: inherit; font-size: 12px; padding: 6px 4px; border: 0; border-radius: 7px; background: transparent; color: inherit; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wc-tab.wc-on { background: rgba(127,127,127,.16); font-weight: 600; }
+/* 侧栏拖窄后四个页签放不下「插件（11）」这种标签：整段被省略号吃掉反而更难认。
+   窄于阈值时只留类别名，条数收起来——条数在中央视图和导航里都还看得到。
+   阈值按**容器宽度**算（container-type: inline-size 量的是内容盒，已扣掉
+   tabbar 左右各 12px 的 padding）：实测外层 330px（容器 306px）时四个标签
+   带条数刚好放得下，326px 起就溢出，所以取 310 留几像素余量。 */
+@container (max-width: 310px) {
+  .wc-tab-count { display: none; }
+}
+/* 再窄一点连字号也收：四个两字标签各占 1/4，12px 在 220px 宽下就贴边了。 */
+@container (max-width: 240px) {
+  .wc-tab { font-size: 11px; padding: 6px 2px; }
+}
 .wc-card { background: rgba(127,127,127,.055); border: 1px solid rgba(127,127,127,.14); border-radius: 10px; padding: 0 12px; }
 .wc-compact .wc-card { padding: 0 10px; }
 .wc-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 0; border-bottom: 1px solid rgba(127,127,127,.12); }
@@ -285,7 +302,9 @@ ${markdownCss("wc", {
 .wc-dot.on { background: #37b24d; }
 .wc-dot.name-only, .wc-dot.user-invocable-only { background: #f59f00; }
 .wc-dot.off { background: rgba(127,127,127,.45); }
-.wc-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 0 0 18px; }
+/* 列数写死过 3：加了第 4 类（命令）后第四张卡会掉到第二行、孤零零占一列。
+   用 auto-fit 让列数跟着类别数走，以后再增类别也不用改这里。 */
+.wc-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; margin: 0 0 18px; }
 .wc-stat { padding: 12px 14px; border: 1px solid rgba(127,127,127,.14); border-radius: 10px; background: rgba(127,127,127,.04); }
 .wc-stat-num { font-size: 22px; font-weight: 600; line-height: 1.2; }
 .wc-stat-label { margin-top: 2px; font-size: 12px; opacity: .6; }
@@ -470,20 +489,54 @@ export default function activate(ctx) {
     scriptReady = true;
   }
 
+  let resultSeq = 0;
+
   async function runIo(args, timeoutMs) {
     await ensureScript();
     const loc = await ctx.documentStorage.getLocation();
+    // 结果一律通过文件回传：宿主的 exec 在大 stdout 上会破坏内容（实测 70KB 的
+    // scan 输出被截出一段语法合法但结构错误的 JSON），stdout 只留一个小标记。
+    //
+    // 文件名必须每次唯一：中央页签在轮询、用户还可能同时点刷新，共用同一个
+    // 文件时后一次会先删掉前一次刚写好的结果，两边都读到空。用完即删。
+    const outRel = RESULT_PREFIX + (++resultSeq) + "-" + Date.now() + ".json";
+    const outAbs = joinPath(loc.path, outRel);
     const res = await ctx.bridge.invoke("plugin_exec_run", {
       bin: "node",
-      args: [joinPath(loc.path, SCRIPT_REL)].concat(args),
+      args: [joinPath(loc.path, SCRIPT_REL)].concat(args, ["--out", outAbs]),
       timeoutMs: timeoutMs || IO_TIMEOUT_MS,
     });
-    const stdout = String((res && res.stdout) || "").trim();
+    const stdout = String((res && res.stdout) || "");
     const stderr = String((res && res.stderr) || "").trim();
+    const marker = parseOutput(stdout);
+
+    // 优先读文件：完整结果在这里，不受 stdout 体积限制。
     let parsed = null;
-    try { parsed = JSON.parse(stdout); } catch { parsed = null; }
+    try {
+      const doc = await ctx.documentStorage.readText(outRel);
+      if (doc && typeof doc.content === "string" && doc.content) {
+        parsed = parseOutput(doc.content);
+      }
+    } catch {
+      parsed = null;
+    } finally {
+      // 读到就删：这些文件每轮刷新都会产生一个，留着只会越积越多。
+      try { await ctx.documentStorage.remove(outRel); } catch { /* ignore */ }
+    }
+    // 文件读不到时退回 stdout：`{ok:false,error}` 这类小结果脚本会直接打出来，
+    // 不带 out 字段。带 out 的标记本身没有内容，不能拿来当结果。
+    if (!parsed && marker && marker.out === undefined) parsed = marker;
+
     if (!parsed) {
-      throw new Error("配置脚本没有返回有效结果" + (stderr ? "：" + stderr.slice(0, 300) : ""));
+      // 把退出码与两路的开头都带出来，否则用户和我们只能对着黑盒猜。
+      const code = res && res.code !== undefined ? res.code : (res && res.exitCode);
+      const head = (text) => (text ? String(text).trim().slice(0, 200).replace(/\s+/g, " ") : "");
+      const bits = [];
+      if (code !== undefined && code !== null) bits.push("退出码 " + code);
+      if (head(stdout)) bits.push("stdout: " + head(stdout));
+      if (head(stderr)) bits.push("stderr: " + head(stderr));
+      if (!bits.length) bits.push("没有任何输出");
+      throw new Error("配置脚本没有返回有效结果（" + bits.join("；") + "）");
     }
     if (!parsed.ok) throw new Error(parsed.error || "配置脚本执行失败");
     return parsed;
@@ -583,7 +636,7 @@ export default function activate(ctx) {
     try {
       await runIo(["set", store.ws, row.kind, row.id, next]);
       await refresh(store.ws);
-      set({ note: "已保存。插件改动点 /reload-plugins 生效，MCP 与技能下次会话生效。" });
+      set({ note: "已保存。插件改动点 /reload-plugins 生效，MCP / 技能 / 命令下次会话生效。" });
     } catch (err) {
       set({ error: String((err && err.message) || err) });
     } finally {
@@ -772,13 +825,27 @@ export default function activate(ctx) {
         : "";
       return ["MCP", src, g, team, appr, stuck].filter(Boolean).join(" · ");
     }
+    if (row.kind === "command") {
+      const src = row.source === "plugin"
+        ? "插件 " + (row.plugin || "")
+        : row.source === "personal" ? "个人命令" : "项目命令";
+      const g = row.globalState === "off" ? "全局禁用" : "全局可用";
+      // 命令名就是文件路径推导出来的，相对路径能让用户直接找到 .md。
+      return ["命令", src, g, team, row.rel || ""].filter(Boolean).join(" · ");
+    }
     const src = row.source === "plugin"
       ? "插件 " + (row.plugin || "")
       : row.source === "personal" ? "个人" : "项目";
     const g = row.globalState === "off" ? "全局禁用" : "全局可用";
     // 目录名和技能名不一致时点出来：用户按名字找不到对应目录会以为面板写错了。
     const dir = row.dirName && row.dirName !== row.name ? "目录 " + row.dirName : "";
-    return ["技能", src, g, team, dir, row.shadowed ? "同名个人版优先" : ""].filter(Boolean).join(" · ");
+    // 嵌套子项目里的技能：只给目录名不够——apps/a 与 apps/b 可能各有一个同名技能，
+    // 两行会完全一样，用户分不清该关哪个。锚定到 SKILL.md 的相对路径才能定位。
+    const where = row.rel && row.rel.includes("/") && !row.rel.startsWith(".claude/")
+      ? row.rel
+      : "";
+    return ["技能", src, g, team, dir, where, row.shadowed ? "同名个人版优先" : ""]
+      .filter(Boolean).join(" · ");
   }
 
   // 技能的取值有四种（on / name-only / user-invocable-only / off），
@@ -955,7 +1022,7 @@ export default function activate(ctx) {
     const followDead = row.kind === "mcp" && row.sharedState === "off";
     const opts = row.kind === "mcp"
       ? [[followLabel, "inherit"], [compact ? "关闭" : "项目禁用", "off"]]
-      : row.kind === "skill"
+      : row.kind === "skill" || row.kind === "command"
         ? [
             [followLabel, "inherit"],
             [SKILL_WORD.on, "on"],
@@ -969,7 +1036,7 @@ export default function activate(ctx) {
             [compact ? "关" : "禁用", "off"],
           ];
     // 不认识的取值只展示，不给按钮——任何点击都会覆盖掉原有设置。
-    if (row.kind === "skill" && active === "unknown") {
+    if ((row.kind === "skill" || row.kind === "command") && active === "unknown") {
       return h("div", { className: "wc-seg wc-seg-unknown" },
         h("span", { className: "wc-seg-item is-on", title: SKILL_TIP.unknown }, "其它取值")
       );
@@ -996,12 +1063,12 @@ export default function activate(ctx) {
       return h(SkillSelect, {
         items,
         value: current,
-        placeholder: "技能可见性",
+        placeholder: row.kind === "command" ? "命令可见性" : "技能可见性",
         // 禁用条件依赖选项值，所以走回调而不是逐项写 disabled。
         isDisabled: (it) => disabledFor(it.value),
         // 忙碌时整个下拉禁用（apply 期间再点会覆盖正在进行的写盘）。
         disabled: Boolean(row.busy),
-        title: "技能可见性：" + (SKILL_TIP[active] || ""),
+        title: (row.kind === "command" ? "命令可见性：" : "技能可见性：") + (SKILL_TIP[active] || ""),
         onChange: (value) => {
           if (!row.busy && value !== current) void apply(row, value);
         },
@@ -1115,7 +1182,7 @@ export default function activate(ctx) {
   function Row({ row, compact, showDesc }) {
     const v = view(row);
     const [open, setOpen] = useState(false);
-    const locked = row.kind === "skill" && row.controllable === false;
+    const locked = (row.kind === "skill" || row.kind === "command") && row.controllable === false;
     // 侧栏要简洁：链路展开只在中央视图提供。
     const expandable = !compact;
     return h("div", { className: "wc-item" },
@@ -1158,7 +1225,9 @@ export default function activate(ctx) {
         locked
           ? h("span", {
               className: "wc-badge",
-              title: "这个技能随插件加载，不能单独关闭；要禁用它，请在「插件」里关闭 "
+              title: (row.kind === "command"
+                ? "这个命令随插件加载，不能单独关闭；要禁用它，请在「插件」里关闭 "
+                : "这个技能随插件加载，不能单独关闭；要禁用它，请在「插件」里关闭 ")
                 + (row.plugin || "所属插件"),
             }, "随插件")
         : row.kind === "mcp" && row.projectDefined
@@ -1285,6 +1354,7 @@ export default function activate(ctx) {
       { label: "插件", rows: data.plugins || [] },
       { label: "MCP", rows: data.mcp || [] },
       { label: "技能", rows: data.skills || [] },
+      { label: "命令", rows: data.commands || [] },
     ];
     return h("div", { className: "wc-stats" },
       groups.map((g) => {
@@ -1298,9 +1368,10 @@ export default function activate(ctx) {
     );
   }
 
-  function rowKey(row) {
-    return row.kind + ":" + row.id + ":" + (row.source || "");
-  }
+  // rowKey 定义在 src/lib/model.mjs：单测与 UI 必须用同一份实现，
+  // 否则测试复现一遍算法就成了假绿（手抄的副本不会跟着改）。
+  // 同名命令可同时存在于个人目录与多个嵌套子项目，只拼 kind/id/source 会撞 key，
+  // React 复用节点后两行的开关状态会串——所以必须带 rel。
 
   // 开 > 关 > 跟随全局（生效开在前、生效关在后）> 由插件控制 / 继承自插件；同级按名称。
   function sortRows(rows) {
@@ -1340,7 +1411,7 @@ export default function activate(ctx) {
               type: "button",
               className: "wc-fold-head",
               onClick: () => setFoldOpen((v) => !v),
-            }, (foldOpen ? "▾ " : "▸ ") + "插件提供的技能（" + locked.length + "）"),
+            }, (foldOpen ? "▾ " : "▸ ") + "由插件提供（" + locked.length + "）"),
             foldOpen
               ? h("div", { className: "wc-card", style: { marginTop: 6 } },
                   locked.map((row) => h(Row, { key: rowKey(row), row, compact, showDesc })))
@@ -1594,7 +1665,7 @@ export default function activate(ctx) {
   // 收起后仍留一条紧凑条：标题、条数、覆盖数、诊断数都还在，双击或点按钮展开。
   function CenterHeader({ data, s, groups, active }) {
     const collapsed = Boolean(s.headCollapsed);
-    const overridden = (data.plugins || []).concat(data.mcp || [], data.skills || [])
+    const overridden = (data.plugins || []).concat(data.mcp || [], data.skills || [], data.commands || [])
       .filter(locallyOverridden).length;
     const diagCount = (data.diagnostics || []).length;
     const toggle = () => { void saveSettings({ headCollapsed: !collapsed }); };
@@ -1605,7 +1676,8 @@ export default function activate(ctx) {
         collapsed
           ? h("span", { className: "wc-head-chips" },
               h("span", { className: "wc-chip" },
-                (data.plugins || []).length + " 插件 · " + (data.mcp || []).length + " MCP · " + (data.skills || []).length + " 技能"),
+                (data.plugins || []).length + " 插件 · " + (data.mcp || []).length + " MCP · "
+                  + (data.skills || []).length + " 技能 · " + (data.commands || []).length + " 命令"),
               // 记忆数只有读过一次才有值，没读过就不显示，免得写个「记忆 0」误导。
               s.mem
                 ? h("span", { className: "wc-chip" }, "记忆 " + (s.mem.files || []).length)
@@ -1657,6 +1729,7 @@ export default function activate(ctx) {
       { key: "plugin", title: "插件", rail: "插件", rows: data.plugins || [], empty: "没有可管理的插件", fold: false },
       { key: "mcp", title: "MCP", rail: "MCP", rows: data.mcp || [], empty: "没有继承到 MCP 服务器", fold: false },
       { key: "skill", title: "技能", rail: "技能", rows: data.skills || [], empty: "没有发现技能", fold: true },
+      { key: "command", title: "命令", rail: "命令", rows: data.commands || [], empty: "没有发现自定义命令", fold: true },
     ];
     const tip = h("p", { className: "wc-tip" },
       "只写项目级 .claude/settings.local.json；全局配置不受影响。");
@@ -1815,8 +1888,13 @@ export default function activate(ctx) {
             key: g.key,
             type: "button",
             className: "wc-tab" + (active === g.key ? " wc-on" : ""),
+            // 条数在窄侧栏里会被容器查询隐藏，title 保证它不丢。
+            title: g.title + "（" + g.rows.length + "）",
             onClick: () => set({ activeKind: g.key }),
-          }, g.title + "（" + g.rows.length + "）"))
+          },
+            g.title,
+            h("span", { className: "wc-tab-count" }, "（" + g.rows.length + "）")
+          ))
         )
       );
     }

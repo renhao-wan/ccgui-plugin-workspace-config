@@ -28,6 +28,7 @@ import {
   mcpBlockReason,
   getSkillState,
   setSkillState,
+  commandNameFromRel,
   effectiveState,
 } from "../src/lib/model.mjs";
 
@@ -102,6 +103,16 @@ function writeJsonAtomic(file, data) {
 
 const norm = (p) => String(p || "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 
+/** 相对工作区的路径，用于在界面上指出技能/命令文件在哪。根目录下的只给文件名。 */
+function describeRel(ws, file) {
+  const rel = path.relative(ws, file).replace(/\\/g, "/");
+  // 文件不在工作区里（个人 / 插件来源）就没有可展示的相对路径。
+  // 跨盘符时 path.relative 会原样返回绝对路径，同样要挡掉，否则界面上
+  // 个人技能会显示成一条以 `C:/Users/...` 开头的「相对路径」。
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return "";
+  return rel;
+}
+
 function findProjectEntry(config, ws) {
   const projects = (config && config.projects) || {};
   const target = norm(ws);
@@ -134,6 +145,95 @@ function listSkillDirs(root, source, plugin) {
       description: meta.description,
     });
   }
+  return out;
+}
+
+// 目录里嵌套项目的数量上限。用 20 层挡住符号链接成环；再深的仓库结构
+// 也不该为了列技能把整棵树走一遍。
+const NEST_MAX_DEPTH = 20;
+const NEST_SKIP_DIRS = new Set([
+  "node_modules", ".git", "dist", "build", "out", "target",
+  "vendor", "__pycache__", ".venv", "venv", ".next", ".turbo", "coverage",
+]);
+const NEST_MAX_ENTRIES = 5000;
+
+/**
+ * 找出工作区里嵌套的 `.claude` 目录。官方支持子目录里的技能
+ * （`apps/web/.claude/skills/x/SKILL.md`），命令同理。
+ *
+ * 只走项目内部的目录，跳过 node_modules / dist 这类不可能放技能的地方——
+ * 否则一个前端仓库就要 stat 上万次。
+ */
+function findNestedClaudeDirs(ws, maxDepth) {
+  const dirs = [];
+  const skip = NEST_SKIP_DIRS;
+  let seen = 0;
+
+  const walk = (dir, depth) => {
+    if (depth > maxDepth || seen > NEST_MAX_ENTRIES) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (seen++ > NEST_MAX_ENTRIES) return;
+      if (!entry.isDirectory() || skip.has(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.name === ".claude") {
+        dirs.push(full);
+        // .claude 内部不再往下找。
+        continue;
+      }
+      // 跟随符号链接会成环；只走真实目录。
+      if (entry.isSymbolicLink()) continue;
+      walk(full, depth + 1);
+    }
+  };
+
+  walk(ws, 0);
+  return dirs;
+}
+
+/**
+ * 命令文件：`.claude/commands/**\/*.md`。
+ *
+ * 命令是技能的旧格式，Claude Code 已经把两者并到一起，写同一个 `skillOverrides`。
+ * 但命名规则不同：命令文件没有 `name` frontmatter 字段，只能取路径——
+ * 文件名去扩展名，子目录用 `:` 连起来（`commands/frontend/component.md` → `frontend:component`）。
+ * 用别的键写进去 Claude Code 不认，开关就会「看着生效、实际无效」。
+ * 2026-11-30 用 2.1.319 实测确认：键名必须是带冒号的完整路径。
+ */
+function listCommandFiles(root, source, plugin) {
+  const out = [];
+  const walk = (dir, relParts, depth) => {
+    if (depth > NEST_MAX_DEPTH) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const rel = relParts.concat(entry.name).join("/");
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (NEST_SKIP_DIRS.has(entry.name) || entry.isSymbolicLink()) continue;
+        walk(full, relParts.concat(entry.name), depth + 1);
+      } else if (/\.md$/i.test(entry.name)) {
+        // 命令名由路径决定，frontmatter 里没有 name；description 照常读。
+        out.push({
+          name: commandNameFromRel(rel),
+          source,
+          plugin: plugin || null,
+          path: full,
+          description: readSkillMeta(full).description,
+        });
+      }
+    }
+  };
+  walk(root, [], 0);
   return out;
 }
 
@@ -390,6 +490,13 @@ function scan(ws) {
   skills.push(...listSkillDirs(path.join(CLAUDE_DIR, "skills"), "personal"));
   skills.push(...listSkillDirs(path.join(ws, ".claude", "skills"), "project"));
 
+  // 嵌套 .claude：官方支持子目录里的技能与命令（monorepo 常见）。
+  // 根目录的 .claude 已经在上面扫过，这里按路径去重。
+  const nestedClaudeDirs = findNestedClaudeDirs(ws, NEST_MAX_DEPTH);
+  for (const dir of nestedClaudeDirs) {
+    skills.push(...listSkillDirs(path.join(dir, "skills"), "project"));
+  }
+
   for (const [id, info] of Object.entries(installed)) {
     if (!info.installPath) continue;
     const at = id.lastIndexOf("@");
@@ -397,9 +504,19 @@ function scan(ws) {
     skills.push(...listSkillDirs(path.join(info.installPath, "skills"), "plugin", pluginName));
   }
 
+  // 同名技能可能从多个嵌套目录冒出来；按「名字 + 绝对路径」去重，
+  // 免得同一份文件被列两次。
+  const seenSkillPath = new Set();
+  const uniqueSkills = skills.filter((s) => {
+    const key = path.resolve(s.path).toLowerCase();
+    if (seenSkillPath.has(key)) return false;
+    seenSkillPath.add(key);
+    return true;
+  });
+
   const globalOverrides = globalSettings.skillOverrides || {};
   const seen = new Map();
-  const skillRows = skills.map((s) => {
+  const skillRows = uniqueSkills.map((s) => {
     // 全局层同样是四态，压成 on/off 会让「仅名称」看起来像完整启用。
     const globalState = Object.prototype.hasOwnProperty.call(globalOverrides, s.name)
       ? getSkillState(globalSettings, s.name)
@@ -414,6 +531,8 @@ function scan(ws) {
       source: s.source,
       plugin: s.plugin,
       description: s.description || "",
+      // 嵌套 .claude 里的技能，让用户看得出它在哪个子项目里。
+      rel: describeRel(ws, s.path),
       globalState,
       projectState,
       localState: getSkillState(local, s.name),
@@ -425,6 +544,53 @@ function scan(ws) {
     if (!seen.has(key)) seen.set(key, []);
     seen.get(key).push(s.source);
     return row;
+  });
+
+  /* ---------------- commands ---------------- */
+  // 命令与技能共用 skillOverrides（官方已把旧 .claude/commands 并入 skills），
+  // 所以状态读写完全复用同一套函数；差别只在「名字怎么来」和展示。
+  const commandFiles = [];
+  commandFiles.push(...listCommandFiles(path.join(CLAUDE_DIR, "commands"), "personal"));
+  commandFiles.push(...listCommandFiles(path.join(ws, ".claude", "commands"), "project"));
+  for (const dir of nestedClaudeDirs) {
+    commandFiles.push(...listCommandFiles(path.join(dir, "commands"), "project"));
+  }
+  for (const [id, info] of Object.entries(installed)) {
+    if (!info.installPath) continue;
+    const at = id.lastIndexOf("@");
+    const pluginName = at > 0 ? id.slice(0, at) : id;
+    commandFiles.push(...listCommandFiles(path.join(info.installPath, "commands"), "plugin", pluginName));
+  }
+
+  const seenCommandPath = new Set();
+  const uniqueCommands = commandFiles.filter((c) => {
+    const key = path.resolve(c.path).toLowerCase();
+    if (seenCommandPath.has(key)) return false;
+    seenCommandPath.add(key);
+    return true;
+  });
+
+  const commandRows = uniqueCommands.map((c) => {
+    const globalState = Object.prototype.hasOwnProperty.call(globalOverrides, c.name)
+      ? getSkillState(globalSettings, c.name)
+      : "on";
+    const projectState = getSkillState(projectLayer, c.name);
+    return {
+      kind: "command",
+      id: c.name,
+      name: c.name,
+      // 文件名就是命令名，另给相对路径方便定位。
+      rel: describeRel(ws, c.path),
+      source: c.source,
+      plugin: c.plugin,
+      description: c.description || "",
+      globalState,
+      projectState,
+      localState: getSkillState(local, c.name),
+      sharedState: getSkillState(shared, c.name),
+      effectiveState: effectiveState(projectState, globalState),
+      controllable: c.source !== "plugin",
+    };
   });
 
   for (const row of skillRows) {
@@ -471,17 +637,31 @@ function scan(ws) {
     }
   }
 
-  const knownSkills = new Set(skillRows.map((r) => r.name));
+  const knownSkills = new Set(skillRows.map((r) => r.name).concat(commandRows.map((r) => r.name)));
   for (const name of Object.keys(local.skillOverrides || {})) {
     // 旧版本用目录名当键，遇到 frontmatter 改了 name 的技能就会留下一条
     // Claude Code 根本不认的键；按残留报出来，用户才知道该清掉。
-    if (!knownSkills.has(name)) diag("stale", "skill", name, name, "技能已不存在，本地仍保留开关", true);
+    if (!knownSkills.has(name)) diag("stale", "skill", name, name, "技能或命令已不存在，本地仍保留开关", true);
   }
   for (const r of skillRows) {
-    const localTouched = Object.prototype.hasOwnProperty.call(local.skillOverrides || {}, r.name);
     if (r.shadowed) diag("info", "skill", r.id, r.name, "项目版本被同名个人技能遮蔽", false);
-    if (r.controllable === false && localTouched) {
-      diag("warn", "skill", r.id, r.name, "插件提供的技能不受本地开关控制", false);
+  }
+  // 命令与技能写的是同一个 skillOverrides 键，所以「插件不可控」这类判定必须
+  // 两边合并成一条：同一项资源不该因为从哪个入口看而给出两种诊断。
+  const skillNames = new Set(skillRows.map((r) => r.name));
+  const commandNames = new Set(commandRows.map((r) => r.name));
+  const pluginLocked = [...skillRows, ...commandRows]
+    .filter((r) => r.controllable === false)
+    .filter((r) => Object.prototype.hasOwnProperty.call(local.skillOverrides || {}, r.name));
+  for (const r of pluginLocked) {
+    const what = skillNames.has(r.name) && commandNames.has(r.name) ? "技能或命令" : "技能";
+    diag("warn", "skill", r.name, r.name, "插件提供的" + what + "不受本地开关控制", false);
+  }
+  // 同名命令与技能共用一个 skillOverrides 键：改任一边，两边一起变。
+  // 不提示的话，用户在「命令」里关掉 deploy，会觉得「技能」里的 deploy 也莫名关了。
+  for (const r of commandRows) {
+    if (skillNames.has(r.name)) {
+      diag("info", "command", r.id, r.name, "与同名技能共用一个开关，改动会同时影响两者", false);
     }
   }
 
@@ -534,6 +714,7 @@ function scan(ws) {
     plugins,
     mcp,
     skills: skillRows,
+    commands: commandRows,
     diagnostics,
     // 界面要拿它解释「为什么批准了还没连上」。
     workspaceTrusted,
@@ -962,6 +1143,8 @@ function set(ws, kind, id, state) {
   if (kind === "plugin") next = setPluginState(current, id, state);
   else if (kind === "mcp") next = setMcpState(current, id, state);
   else if (kind === "skill") next = setSkillState(current, id, state);
+  // 命令与技能写同一个键，只是入口不同；行为完全一致。
+  else if (kind === "command") next = setSkillState(current, id, state);
   else if (kind === "mcpApproval") {
     const out = setMcpApproval(current, id, approvalStateForCleanup(state));
     next = out.settings;
@@ -991,6 +1174,7 @@ function setMany(ws, opsJson) {
     if (kind === "plugin") next = setPluginState(next, id, state);
     else if (kind === "mcp") next = setMcpState(next, id, state);
     else if (kind === "skill") next = setSkillState(next, id, state);
+    else if (kind === "command") next = setSkillState(next, id, state);
     else if (kind === "mcpApproval") {
       next = setMcpApproval(next, id, approvalStateForCleanup(state)).settings;
     }
@@ -1067,20 +1251,54 @@ function probeMcp(ws, name) {
   return { ok: true, name, status: parsed.status, detail: parsed.detail, elapsedMs };
 }
 
+/* ---------------- 输出 ----------------
+ *
+ * 结果默认走 stdout。但宿主的 exec 在 stdout 较大时**会破坏内容**（实测 MatrixHub
+ * 70KB 的输出被截出一段结构错误但语法合法的 JSON：`workspace` 的值变成 files.local
+ * 的路径，中间 `","files":{"local":"` 整段消失），解析出来就是「没有返回有效结果」。
+ * 所以调用方可以传 `--out <file>`：脚本把完整结果写进文件，stdout 只回一个
+ * `{ok:true,out:"<file>"}` 小标记。文件路径由插件数据目录提供，不经过 stdout。 */
+function emit(result, outFile) {
+  if (outFile) {
+    fs.mkdirSync(path.dirname(outFile), { recursive: true });
+    fs.writeFileSync(outFile, JSON.stringify(result), "utf8");
+    process.stdout.write(JSON.stringify({ ok: result.ok !== false, out: outFile }));
+    return;
+  }
+  process.stdout.write(JSON.stringify(result));
+}
+
+/** 把 `--out <file>` 从参数里摘出来，剩下的按位置参数处理。 */
+function splitOut(argv) {
+  const args = [];
+  let out = "";
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--out") {
+      out = argv[++i] || "";
+    } else if (argv[i].startsWith("--out=")) {
+      out = argv[i].slice("--out=".length);
+    } else {
+      args.push(argv[i]);
+    }
+  }
+  return { args, out };
+}
+
 function main() {
-  const argv = process.argv.slice(2);
+  const { args, out } = splitOut(process.argv.slice(2));
+  const argv = args;
   const action = argv[0];
   const ws = argv[1];
   if (action === "setMany") {
     if (!ws) throw new Error("用法：config-io.mjs setMany <workspace> <json>");
     if (!fs.existsSync(ws)) throw new Error("工作区不存在：" + ws);
-    process.stdout.write(JSON.stringify(setMany(ws, argv[2] || "[]")));
+    emit(setMany(ws, argv[2] || "[]"), out);
     return;
   }
   if (action === "probe") {
     if (!ws) throw new Error("用法：config-io.mjs probe <workspace> <serverName>");
     if (!fs.existsSync(ws)) throw new Error("工作区不存在：" + ws);
-    process.stdout.write(JSON.stringify(probeMcp(ws, argv[2])));
+    emit(probeMcp(ws, argv[2]), out);
     return;
   }
   const [, , kind, id, state] = argv;
@@ -1092,12 +1310,20 @@ function main() {
   else if (action === "memory") result = collectMemory(ws);
   else if (action === "memoryRead") result = readMemory(ws, argv[2]);
   if (!result) throw new Error("未知动作：" + action);
-  process.stdout.write(JSON.stringify(result));
+  emit(result, out);
 }
 
 try {
   main();
 } catch (err) {
-  process.stdout.write(JSON.stringify({ ok: false, error: String((err && err.message) || err) }));
+  // 出错时同样走 emit：--out 模式下必须把错误写进文件，否则界面只能拿到
+  // 那个小标记，看不到真正的失败原因。
+  const fail = { ok: false, error: String((err && err.message) || err) };
+  try {
+    const { out } = splitOut(process.argv.slice(2));
+    emit(fail, out);
+  } catch {
+    process.stdout.write(JSON.stringify(fail));
+  }
   process.exitCode = 1;
 }

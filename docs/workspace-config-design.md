@@ -8,11 +8,12 @@
 CC GUI 和 CC Switch 都只能管理全局配置（`~/.claude/settings.json`、`~/.claude.json`）。
 Claude Code 本身有项目级覆盖机制，但散落在三个键、三套语义里，没有统一入口。
 
-本插件提供一个面板，按**当前工作区**管理三类资源，只做开关，不增删：
+本插件提供一个面板，按**当前工作区**管理四类资源，只做开关，不增删：
 
 - 插件（plugin）
 - MCP server
 - 技能（skill）
+- 命令（command）
 
 硬约束：
 
@@ -34,7 +35,7 @@ CC GUI 里「工作区」就是**当前会话所在的项目目录**，不是应
 
 中央页签的组件**拿不到** `workspacePath` prop，所以插件每 2.5 秒轮询一次 `getMetadata()`（页面隐藏时跳过），只有宿主真的换了目录才跟着切换。用「上一次看到的宿主工作区」比对，而不是每轮强行覆盖，是为了不把用户在中央视图里手动选的工作区拉回去——手动选择会保留到下一次宿主切换为止。
 
-## 2. 三类资源的项目级语义
+## 2. 四类资源的项目级语义
 
 ### 2.1 插件
 
@@ -77,6 +78,31 @@ CC GUI 里「工作区」就是**当前会话所在的项目目录**，不是应
 | personal | 五档开关（侧栏因宽度改自绘下拉；**不用 `<select>`**，Windows 原生控件外观与宿主不搭；展开的菜单是绝对定位浮层，不占文档流，否则会把当前行和整块列表撑高） |
 | project | 五档开关 |
 | plugin | 只读，显示「由插件控制」 |
+
+**嵌套 `.claude/skills/`**：官方支持子目录里的技能（`apps/web/.claude/skills/x/SKILL.md`，monorepo 常见），旧扫描只认工作区根目录，会把它们全漏掉。现在按项目内部目录递归查找所有 `.claude/`，跳过 `node_modules`、`dist`、`.git` 等不可能放技能的目录，深度上限 20 层、条目上限 5000，防止符号链接成环。行上带 `rel`（相对工作区的路径）并显示在 meta 里：`apps/a` 与 `apps/b` 各有一个同名技能时，只显示目录名会让两行完全一样，无从分辨该关哪一个。
+
+### 2.3.1 命令（command）
+
+Claude Code 已经把自定义斜杠命令**并入 skills**：`.claude/commands/deploy.md` 与 `.claude/skills/deploy/SKILL.md` 产出同一个 `/deploy`，写同一个 `skillOverrides`。所以命令不是第五个配置键，而是同一套开关的**另一个入口**。
+
+| 项 | 技能 | 命令 |
+|---|---|---|
+| 扫描路径 | `skills/*/SKILL.md` | `commands/**/*.md` |
+| 名字来源 | frontmatter `name`，目录名回落 | **只能由路径推导**：文件名去 `.md`，子目录用 `:` 连接 |
+| 示例 | `.claude/skills/fancy/SKILL.md` + `name: deploy` → `deploy` | `.claude/commands/frontend/component.md` → `frontend:component` |
+| 写入键 | `skillOverrides[name]` | 同左 |
+| 四态 | on / name-only / user-invocable-only / off | 同左 |
+
+命令文件**没有 `name` frontmatter 字段**（官方明确），所以键名只能由路径推导。2026-11-30 用 Claude Code 2.1.319 实测确认：
+
+- `frontend:component` 能关掉 `/frontend:component`，改成 `on` 后恢复可见——冒号形式就是 Claude Code 认的键名；
+- 只写 `component` 无效，开关会「看着生效、实际什么也没改」；
+- 同名命令与技能共用一个键（`deploy` 同时存在 command 文件与 skill 目录时，关一个两边都关），诊断区给一条 info 提示，不做拦截；
+- 嵌套 `.claude/skills/` 里的技能同样能被 `skillOverrides` 关掉。
+
+面板里命令是独立类别，行上标「命令 · 个人命令 / 项目命令」并显示相对路径。插件自带的命令只读。
+
+**行 key 必须带 `rel`**：同名命令可以同时存在于个人目录与多个嵌套子项目（`apps/a`、`apps/b` 各有 `deploy.md`），它们的 `kind / id / source` 完全相同。只拼这三段会撞 React key，节点被复用后两行的开关状态会互相干扰。`rowKey` 收在 `src/lib/model.mjs`，构建时内联进 UI，单测、冒烟与界面共用同一份实现。
 
 ### 2.4 项目 `.mcp.json` 的审批
 
@@ -123,9 +149,14 @@ main.js（单文件 ESM）
 
 运行时：
   documentStorage.writeTextAtomic("runtime/config-io.mjs", SCAN_SOURCE)
-  bridge.invoke("plugin_exec_run", { bin: "node", args: [脚本, "scan"|"set"|"probe"|"memory"|"memoryRead", ...] })
-  脚本读改写 .claude/settings.local.json，stdout 输出单行 JSON
+  bridge.invoke("plugin_exec_run", { bin: "node", args: [脚本, <动作>, ..., "--out", <结果文件>] })
+  脚本读改写 .claude/settings.local.json，把完整结果写进 --out 指定的文件，
+  stdout 只回一个 {"ok":true,"out":"<结果文件>"} 小标记，UI 再从文件读
 ```
+
+**为什么不直接用 stdout 回传**：宿主的 `plugin_exec_run` 在 stdout 较大时会破坏内容。实测（MatrixHub，约 70 KB）拿到的是一段**语法合法但结构错乱**的 JSON——`workspace` 的值变成了 `files.local` 的路径，中间 `","files":{"local":"` 整段消失。整段解析失败后界面只能报「配置脚本没有返回有效结果」，而报错里附带的 stdout 片段看起来又像个正常结果，极具误导性。改成文件回传后 stdout 只有约 40 字节。
+
+结果文件按「序号 + 时间戳」唯一命名、读完即删：中央页签在轮询、用户还可能同时点刷新，共用同一个文件名时后一次会先删掉前一次刚写好的结果，两边都读到空。
 
 宿主不提供文件系统 API（`documentStorage` 是插件私有隔离存储，`assets.grantDirectory` 只给资源 URL），`exec:node` 是唯一能碰项目目录的通路。
 
@@ -177,6 +208,10 @@ effectiveState = projectState === "inherit" ? globalState : projectState
 | `~/.claude/plugins/cache/**/skills/*/SKILL.md` | plugin 技能 |
 | `~/.claude/skills/*/SKILL.md` | personal 技能 |
 | `<ws>/.claude/skills/*/SKILL.md` | project 技能 |
+| `<ws>/**/.claude/skills/*/SKILL.md` | 嵌套子项目的 project 技能（跳过 node_modules 等） |
+| `~/.claude/commands/**/*.md` | personal 命令 |
+| `<ws>/.claude/commands/**/*.md` | project 命令，含嵌套子项目 |
+| `<plugin>/commands/*.md` | 插件命令（只读） |
 | `<ws>/.mcp.json` | project MCP；其审批结果在 `settings.local.json` 的三个 `*McpjsonServers` / `enableAllProjectMcpServers` 键里 |
 | `<ws>/.claude/settings.json` | 团队配置（只读，用于展示冲突） |
 | `<ws>/.claude/settings.local.json` | 读写目标 |
@@ -187,11 +222,11 @@ effectiveState = projectState === "inherit" ? globalState : projectState
 
 ## 6. UI
 
-- **右侧 panel tab**：跟随 `workspacePath`，紧凑列表 + 三态分段控件；三个类别用页内页签切换，页签条固定在滚动区外（列表再长也不会把切换器顶走）
-- **中央 center tab**：同一 store 的宽视图，**左侧导航 + 右侧详情**——一次只看一类（插件 / MCP / 技能 / 记忆），不会再有三块列表同时出现；左导航每项带总数，有本地覆盖时追加覆盖数徽标；搜索与「只看本地覆盖」只作用于当前类别，切类别会清空搜索词；窄屏（<880px）导航翻到顶部变成横向滚动条。需先在右侧面板激活一次工作区
+- **右侧 panel tab**：跟随 `workspacePath`，紧凑列表 + 三态分段控件；四个类别用页内页签切换，页签条固定在滚动区外（列表再长也不会把切换器顶走）
+- **中央 center tab**：同一 store 的宽视图，**左侧导航 + 右侧详情**——一次只看一类（插件 / MCP / 技能 / 命令 / 记忆），不会再有多块列表同时出现；左导航每项带总数，有本地覆盖时追加覆盖数徽标；搜索与「只看本地覆盖」只作用于当前类别，切类别会清空搜索词；窄屏（<880px）导航翻到顶部变成横向滚动条。需先在右侧面板激活一次工作区
 - 每行显示：名称、来源元信息（市场 / scope / personal|project|plugin）、三态控件
 - plugin 技能行显示「由插件控制」徽标
-- 保存后提示生效方式：插件 `/reload-plugins`，MCP 与技能新会话
+- 保存后提示生效方式：插件 `/reload-plugins`，MCP / 技能 / 命令新会话
 
 ### 6.1 分层显示
 
@@ -215,9 +250,9 @@ effectiveState = projectState === "inherit" ? globalState : projectState
 | level | 场景 | 可清理 |
 |---|---|---|
 | `error` | `settings.local.json` 不是合法 JSON，面板拒绝写入 | 否 |
-| `stale` | local 里有键，但对应插件 / 技能 / MCP 已不存在；`.mcp.json` 里已没有的 server 仍留在审批名单里 | 是 |
-| `warn` | 全局启用但未安装；团队层禁用的 MCP；插件技能被本地覆盖；项目 `.mcp.json` 的 server 待审批；已批准但工作区未信任；`/mcp` 里被手动关闭 | 否 |
-| `info` | 项目技能被同名个人技能遮蔽；工作区未信任且存在项目 server（汇总一条，不逐条刷屏） | 否 |
+| `stale` | local 里有键，但对应插件 / 技能 / 命令 / MCP 已不存在；`.mcp.json` 里已没有的 server 仍留在审批名单里 | 是 |
+| `warn` | 全局启用但未安装；团队层禁用的 MCP；插件技能或命令被本地覆盖；项目 `.mcp.json` 的 server 待审批；已批准但工作区未信任；`/mcp` 里被手动关闭 | 否 |
+| `info` | 项目技能被同名个人技能遮蔽；命令与同名技能共用一个开关；工作区未信任且存在项目 server（汇总一条，不逐条刷屏） | 否 |
 
 残留项之所以必须由诊断区处理：列表只列现存资源，这些键不在任何列表里，用户没有其他入口。清理复用 `setMany` 的 `inherit` 操作，不新增写命令；审批类型在写入层把 `inherit` 翻译成 `pending`，等价于「把这一条从两个名单里删掉」。
 
@@ -319,13 +354,13 @@ node config-io.mjs memoryRead <workspace> <path> 读正文
 
 **显示方式是三选一**（分栏 / 仅列表 / 仅正文），不是两个「收起/展开」按钮来回切：来回切的时候按钮文案会变、当前处在哪一态要靠记。三选一里点当前模式就回到分栏，因此不存在「两边都收空」。首次进入、还在读的时候也渲染同一条头和同一个模式控件，只有内容区换成「读取中…」——读完只是内容出现，界面不会整个换一套样子。窄屏（<880px）恢复整页滚动，否则两段内容各被压成半屏高。
 
-**中央视图的类别导航可收起**：导航头部有收起按钮，收起后折成一条 46px 的图标栏，**仍然保留四个类别入口**（插件 / MCP / 技能 / 记忆），点一下就切，收起不等于把导航弄丢。状态存在 `settings.navCollapsed`，与顶部区收起一样跨会话保持；窄屏下导航本来就是顶部横条，窄栏退化成一行。
+**中央视图的类别导航可收起**：导航头部有收起按钮，收起后折成一条 46px 的图标栏，**仍然保留五个类别入口**（插件 / MCP / 技能 / 命令 / 记忆），点一下就切，收起不等于把导航弄丢。状态存在 `settings.navCollapsed`，与顶部区收起一样跨会话保持；窄屏下导航本来就是顶部横条，窄栏退化成一行。
 
 ## 7. 已知限制
 
 1. ~~`skillOverrides` 的跨层合并需实测~~ 已实测（Claude Code 2.1.319）：项目层 `on` 能压过 user 层 `off`，双向成立，团队层同样参与
 2. MCP 只有 deny 语义，没有反向启用
-3. plugin 技能无法单独禁用
+3. plugin 技能与 plugin 命令无法单独禁用（只能关整个插件）
 4. 项目 `.mcp.json` 的「待审批」在 `enableAllProjectMcpServers: true` 时不可达，界面只能提示
 5. 共享包 `validate-core` 未覆盖 `registerPanelTab` 的权限检测，产生一条固定 warn
 6. 远程工作区（`host:workspace:remote`）下 `exec:node` 的执行位置未验证
@@ -335,8 +370,10 @@ node config-io.mjs memoryRead <workspace> <path> 读正文
 10. 记忆落点只看**磁盘上的配置推断**，不看会话内实际加载结果。`/memory` 的开关写进 user settings、`/context` 的加载明细都不在配置里；两者与推断不一致时，面板不会自我修正
 11. `autoMemoryDirectory` 写在 `--settings` 传入的文件或 managed settings（policy）时不参与解析——插件只读 user / 项目 local / 项目 shared 三层
 12. 插件提供的 subagent 也可以声明 `memory`，但其目录与手动放置的 agent 相同，面板不区分来源
+13. 内置命令（`/clear`、`/compact`、`/model` 等）**没有**项目级或全局的单独开关，只有整个会话的 CLI 参数 `--disable-slash-commands`；面板不列出它们，也没有替代方案
+14. 嵌套 `.claude/` 的扫描有上限（20 层、5000 条目），且不跟随符号链接；极深的 monorepo 或链接出来的目录可能漏掉
 
 ## 8. 测试
 
-- 18 条纯逻辑单测：三态读写、技能四态往返与 `unknown` 只读、`.mcp.json` 审批（拒绝优先、名单互斥、总开关语义）、`mcpBlockReason` 五道闸的优先级与信任只挡批准侧、空键清理、保留非托管键、生效态
-- 397 项冒烟检查：临时 HOME + 真实落盘脚本，覆盖 scan / set / 再 scan / 还原，并断言全局文件未被修改；技能四态与 `.mcp.json` 审批包含「待审批的 server 不显示成生效」「name-only 不被改写」「总开关开着时 pending 如实回报」等回归断言；另含坏 JSON 文件拒绝写入、审批名单残留可清理、`CLAUDE_CONFIG_DIR` 生效、frontmatter `name` 覆盖目录名四组用例；**记忆落点**一组覆盖默认 slug、`autoMemoryDirectory`（绝对路径 / `~/` 展开 / 相对路径标无效）、覆盖后默认目录不再被读取、`CLAUDE_CODE_PROJECT_DIR_NAME` 固定名、项目层设置未信任时回落默认目录并标 `ignoredBy=untrusted`、信任后同一设置生效、`blockReadsOutsideWorkingDirectories` 开启时回落、`autoMemoryEnabled=false` 与环境变量的关闭提示；**subagent 记忆**一组覆盖三个 scope 的目录枚举、agent 名与文件数摘要、排序位置、白名单可读与跨目录拒读；**信任层与 `/mcp` 开关**一组覆盖「未信任 + 已批准 → untrusted / off / 有 warn 诊断」「已信任 → 连上」「`/mcp` 关闭 → runtime-disabled」「拒绝不受信任影响」「全局禁用压过一切」「汇总 info 只出一条」；**MCP 连接自检**一组用假 CLI（`fake-bin/claude` + `claude.cmd`）覆盖五种 Status 输出与无法识别的状态，并用 9 个危险 server 名验证命令注入防护、6 个合法名确认不误伤；**工作区跟随**一组让 `ctx.workspace.getMetadata()` 换一个目录，断言中央视图在一个轮询周期内跟上（把轮询关掉这条会失败，避免假绿）；记忆动作包含 slug 派生、三类来源、索引排序、白名单外拒读、空工作区兜底。另用 fake-react 真实渲染右侧面板、中央页签与设置页，包含团队层 fixture、五档按钮与**自绘**下拉（断言不是原生 select、菜单 CSS 必须是绝对定位浮层而不是行内展开、展开五档、当前项高亮、再点收起，「仅名称/仅手动」必须带解释性 title）、**Toast 实色底**（读注入的 CSS 字符串，禁止半透明底）、审批控件写盘、**未信任时灰点 + 徽标 + title 三处都要说出来**、诊断识别与清理、生效链路展开、自检按钮文案与「无 CLI 时如实降级、有结果后改口重测」、页签固定位置与切换归顶、左导航切换与覆盖数徽标、顶部区收起/展开、记忆列表与 Markdown 正文渲染、**记忆两栏独立滚动**（外层 `wc-scroll-fixed` + 两栏 `overflow-y: auto`，去掉外层换成普通滚动时断言会失败）、**三选一显示模式**（分栏 / 仅列表 / 仅正文，点当前模式回分栏，不存在收空）、**首次进入与读完后的界面结构一致**（还没读完时头部和模式控件已在）、**类别导航收起后仍能切类别**（拿掉窄栏里的类目项时断言会失败）、**类别导航收起状态持久化**。检查项数由 `assert` 计数包装统计，不再手写
+- 21 条纯逻辑单测：三态读写、技能四态往返与 `unknown` 只读、命令名由路径推导（子目录拼冒号、反斜杠归一、扩展名大小写）、命令与技能共用 `skillOverrides`、`rowKey` 在同名项跨子项目时必须不同、`.mcp.json` 审批（拒绝优先、名单互斥、总开关语义）、`mcpBlockReason` 五道闸的优先级与信任只挡批准侧、空键清理、保留非托管键、生效态
+- 449 项冒烟检查：临时 HOME + 真实落盘脚本，覆盖 scan / set / 再 scan / 还原，并断言全局文件未被修改；**命令与嵌套扫描**一组覆盖根目录命令、子目录命令拼冒号、嵌套 `.claude` 里的技能与命令、同名命令在两子项目各列一行且 `rel` 不同、`rowKey` 不撞、`node_modules` 下的 `.claude` 被跳过、个人技能的 `rel` 必须为空（跨盘符时 `path.relative` 会返回绝对路径）、命令写入后 `localState` 变 `off`、同名命令+技能给一条 info、插件命令被本地覆盖给一条 warn；技能四态与 `.mcp.json` 审批包含「待审批的 server 不显示成生效」「name-only 不被改写」「总开关开着时 pending 如实回报」等回归断言；另含坏 JSON 文件拒绝写入、审批名单残留可清理、`CLAUDE_CONFIG_DIR` 生效、frontmatter `name` 覆盖目录名四组用例；**记忆落点**一组覆盖默认 slug、`autoMemoryDirectory`（绝对路径 / `~/` 展开 / 相对路径标无效）、覆盖后默认目录不再被读取、`CLAUDE_CODE_PROJECT_DIR_NAME` 固定名、项目层设置未信任时回落默认目录并标 `ignoredBy=untrusted`、信任后同一设置生效、`blockReadsOutsideWorkingDirectories` 开启时回落、`autoMemoryEnabled=false` 与环境变量的关闭提示；**subagent 记忆**一组覆盖三个 scope 的目录枚举、agent 名与文件数摘要、排序位置、白名单可读与跨目录拒读；**信任层与 `/mcp` 开关**一组覆盖「未信任 + 已批准 → untrusted / off / 有 warn 诊断」「已信任 → 连上」「`/mcp` 关闭 → runtime-disabled」「拒绝不受信任影响」「全局禁用压过一切」「汇总 info 只出一条」；**MCP 连接自检**一组用假 CLI（`fake-bin/claude` + `claude.cmd`）覆盖五种 Status 输出与无法识别的状态，并用 9 个危险 server 名验证命令注入防护、6 个合法名确认不误伤；**工作区跟随**一组让 `ctx.workspace.getMetadata()` 换一个目录，断言中央视图在一个轮询周期内跟上（把轮询关掉这条会失败，避免假绿）；记忆动作包含 slug 派生、三类来源、索引排序、白名单外拒读、空工作区兜底。另用 fake-react 真实渲染右侧面板、中央页签与设置页，包含团队层 fixture、五档按钮与**自绘**下拉（断言不是原生 select、菜单 CSS 必须是绝对定位浮层而不是行内展开、展开五档、当前项高亮、再点收起，「仅名称/仅手动」必须带解释性 title）、**Toast 实色底**（读注入的 CSS 字符串，禁止半透明底）、审批控件写盘、**未信任时灰点 + 徽标 + title 三处都要说出来**、诊断识别与清理、生效链路展开、自检按钮文案与「无 CLI 时如实降级、有结果后改口重测」、页签固定位置与切换归顶、**命令是独立类别**（左导航可切换、子目录命令按冒号显示、行上带文件相对路径、插件命令标「随插件」、同名命令在 UI 上也各渲染一行）、**统计区覆盖四类**（四张卡，且 CSS 不得写死三列）、左导航切换与覆盖数徽标、顶部区收起/展开、记忆列表与 Markdown 正文渲染、**记忆两栏独立滚动**（外层 `wc-scroll-fixed` + 两栏 `overflow-y: auto`，去掉外层换成普通滚动时断言会失败）、**三选一显示模式**（分栏 / 仅列表 / 仅正文，点当前模式回分栏，不存在收空）、**首次进入与读完后的界面结构一致**（还没读完时头部和模式控件已在）、**类别导航收起后仍能切类别**（拿掉窄栏里的类目项时断言会失败）、**类别导航收起状态持久化**。检查项数由 `assert` 计数包装统计，不再手写

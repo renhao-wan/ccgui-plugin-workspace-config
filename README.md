@@ -1,6 +1,6 @@
 # 工作区配置 workspace-config
 
-CC GUI 插件。把「当前工作区」的 Claude Code 配置收进一个面板：MCP、插件、技能各一个开关。
+CC GUI 插件。把「当前工作区」的 Claude Code 配置收进一个面板：MCP、插件、技能、命令各一个开关。
 
 ## 为什么需要它
 
@@ -11,6 +11,7 @@ CC GUI 和 CC Switch 管理的是**全局**配置——写 `~/.claude/settings.j
 | 插件 | `enabledPlugins` | 跟随全局 | 在本项目启用 / 禁用 |
 | MCP | `deniedMcpServers` | 跟随全局 | 在本项目屏蔽（不能解除全局的禁用） |
 | 技能 | `skillOverrides` | 跟随全局 | 五档：跟随 / 启用 / 仅名称 / 仅手动 / 禁用；插件提供的技能除外 |
+| 命令 | `skillOverrides` | 跟随全局 | 与技能同一套五档（命令就是技能的旧格式） |
 | 项目 `.mcp.json` 审批 | `enableAllProjectMcpServers`、`enabledMcpjsonServers`、`disabledMcpjsonServers` | 待审批 | 批准或拒绝本项目的 server |
 
 这个插件只做这些开关，不新增、不删除资源。
@@ -28,10 +29,10 @@ CC GUI 和 CC Switch 管理的是**全局**配置——写 `~/.claude/settings.j
 ## 使用
 
 1. 安装后在右侧面板打开「工作区配置」，它会跟随**当前会话所在的项目目录**。同一工作区下的多个会话标签共享同一个目录，在这些标签之间切换不会变；切到另一个项目的会话时自动跟上（中央页签最多延迟一个轮询周期，约 2.5 秒）
-2. 每项三态：跟随全局 / 启用 / 禁用；技能是五档（跟随 / 启用 / 仅名称 / 仅手动 / 禁用），面板不认识的取值只显示、不写入
-3. 中央页签可打开更大的同款视图：左侧导航选类别、右侧看当前类别的完整列表，搜索与「只看本地覆盖」只作用于当前类别
+2. 每项三态：跟随全局 / 启用 / 禁用；技能与命令是五档（跟随 / 启用 / 仅名称 / 仅手动 / 禁用），面板不认识的取值只显示、不写入
+3. 中央页签可打开更大的同款视图：左侧导航选类别（插件 / MCP / 技能 / 命令 / 记忆）、右侧看当前类别的完整列表，搜索与「只看本地覆盖」只作用于当前类别
 4. 左侧导航最后一项「记忆」可以只读浏览当前工作区的记忆文件：自动记忆（`~/.claude/projects/<slug>/memory/`）、项目 `CLAUDE.md`、个人全局 `CLAUDE.md`。正文按 Markdown 渲染，路径可直接复制去编辑器里改
-5. 插件改动点 `/reload-plugins` 生效；MCP 与技能下次会话生效
+5. 插件改动点 `/reload-plugins` 生效；MCP / 技能 / 命令下次会话生效
 6. 中央视图里点任意一行，展开「全局 → 团队配置 → 本地 →（审批）→ 最终」的生效链路
 7. 中央视图顶部的诊断区会列出残留覆盖、全局启用但未安装、团队层锁死、未批准的 `.mcp.json` server 等问题；残留项可一键清理
 8. MCP 行右侧的「检测」按钮会让 Claude Code 真的连一次这个 server，告诉你它到底连不连得上。**这会启动该 server 的进程**，所以只在手动点击时发生，不会随刷新自动跑
@@ -49,7 +50,22 @@ Claude Code 的 `skillOverrides` 不只有开和关：
 
 后两档不是「禁用」。面板按原值显示，点「启用」也不会把 `name-only` 改写成 `on`。
 
-技能名以 `SKILL.md` 里 frontmatter 的 `name` 为准，目录名只是回落；两者不一致时面板会在行内标出目录名，避免按名字找不到目录。
+技能名以 `SKILL.md` 里 frontmatter 的 `name` 为准，目录名只是回落；两者不一致时面板会在行内标出目录名，避免按名字找不到目录。子目录里的技能（`apps/web/.claude/skills/x/SKILL.md`，monorepo 常见）同样会被列出，行上带相对路径。
+
+## 命令
+
+Claude Code 已经把自定义斜杠命令并入技能：`.claude/commands/deploy.md` 和 `.claude/skills/deploy/SKILL.md` 产出同一个 `/deploy`，写同一个 `skillOverrides`。面板里「命令」是独立类别，开关行为与技能完全一致（五档）。
+
+命名规则不一样：命令文件没有 `name` frontmatter 字段，名字只能由路径推导——文件名去 `.md`，子目录用 `:` 连接。
+
+| 文件 | 命令 |
+|---|---|
+| `.claude/commands/release.md` | `/release` |
+| `.claude/commands/frontend/component.md` | `/frontend:component` |
+
+同名命令与技能共用一个开关：两者都存在时，关一个两边都关，诊断区会提示一句。插件自带的命令只读，只能关整个插件。
+
+内置命令（`/clear`、`/compact` 等）没有单独开关，面板不列出它们。
 
 ## 项目 `.mcp.json` 的审批
 
@@ -89,7 +105,8 @@ Claude Code 的 `skillOverrides` 不只有开和关：
 - 全局启用但本机未安装
 - 团队配置已禁用，MCP 本地无法解除
 - 项目技能被同名个人技能遮蔽
-- 插件提供的技能不受本地开关控制
+- 插件提供的技能或命令不受本地开关控制
+- 命令与同名技能共用一个开关（改动会同时影响两者）
 - 项目 `.mcp.json` 里定义了、但还没批准（本次会话不会连接）
 - 已批准、但当前工作区尚未被信任（批准不生效，仍按待审批处理）
 - 在 `/mcp` 里被手动关闭（本面板无法恢复，需回 `/mcp`）
@@ -106,9 +123,12 @@ Claude Code 的 `skillOverrides` 不只有开和关：
 ```
 main.js 内联 config-io 源码
   → documentStorage.writeTextAtomic("runtime/config-io.mjs", ...)
-  → bridge.invoke("plugin_exec_run", { bin: "node", args: [脚本, "scan"|"set"|"probe"|"memory"|"memoryRead", ...] })
-  → 脚本读改写 .claude/settings.local.json（或只读地跑一次 claude mcp get），输出 JSON
+  → bridge.invoke("plugin_exec_run", { bin: "node", args: [脚本, <动作>, ..., "--out", <结果文件>] })
+  → 脚本读改写 .claude/settings.local.json（或只读地跑一次 claude mcp get）
+  → 完整结果写进 --out 文件，stdout 只回一个小标记，UI 再读文件
 ```
+
+结果不走 stdout 是有原因的：宿主的 exec 在输出较大时会破坏内容（约 70 KB 的实际输出拿到的是一段结构错乱的 JSON），解析失败后只会报一句看不出原因的错。结果文件按序号唯一命名、读完即删，避免并发刷新互相覆盖。
 
 `src/lib/model.mjs` 是纯函数层（状态读写、空键清理、生效态计算），单元测试直接 import。
 

@@ -177,6 +177,71 @@ export function mcpBlockReason({ globalDenied, projectDenied, approval, trusted,
   return null;
 }
 
+/* ------------------------------------------------------------ 命令名 */
+
+/**
+ * `.claude/commands/` 下的命令名。命令是技能的旧格式，写同一个 skillOverrides，
+ * 但命名规则不同：命令文件没有 `name` frontmatter 字段，名字只能由路径推导——
+ * 文件名去扩展名，子目录用 `:` 连接。
+ *
+ *   release.md                 → release
+ *   frontend/component.md      → frontend:component
+ *   a/b/deep.md                → a:b:deep
+ *
+ * 这是 Claude Code 认的键名（2026-11-30 用 2.1.319 实测：冒号形式能关掉嵌套命令，
+ * 只写文件名则无效）。用错键名，开关会「看着生效、实际什么也没改」。
+ */
+export function commandNameFromRel(rel) {
+  const parts = String(rel || "").replace(/\\/g, "/").split("/").filter(Boolean);
+  const last = (parts.pop() || "").replace(/\.md$/i, "");
+  return parts.concat(last).join(":");
+}
+
+/* ------------------------------------------------------------ 行标识 */
+
+/**
+ * 列表行的 React key。
+ *
+ * 必须带上 `rel`：同名命令可以同时存在于个人目录与多个嵌套子项目
+ * （apps/a、apps/b 各有 deploy.md），它们的 kind / id / source / path 之外
+ * 前缀完全相同，只拼前三段会撞 key——React 复用节点后两行的开关状态会串。
+ * `rel` 是文件在工作区内的唯一相对路径；个人与插件来源为空，退回绝对路径。
+ */
+export function rowKey(row) {
+  return [row.kind, row.id, row.source || "", row.rel || row.path || ""].join(":");
+}
+
+/* ------------------------------------------------------------ 子进程输出 */
+
+/**
+ * 从子进程的 stdout 里取出那条 JSON。
+ *
+ * 不能 `JSON.parse(stdout)` 整段解析：宿主 exec 拿到的 stdout 可能带着
+ * node 的告警行、BOM，或末尾多一个换行/杂项——只要不全是一条干净的 JSON，
+ * 整段解析就会失败，界面只能报一句「没有返回有效结果」，完全看不出原因。
+ * 脚本约定只输出一行结果，所以从后往前找第一条能解析成对象的行即可。
+ */
+export function parseOutput(stdout) {
+  const text = String(stdout || "").replace(/^﻿/, "").trim();
+  if (!text) return null;
+  const tryParse = (line) => {
+    try {
+      const value = JSON.parse(line);
+      return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+    } catch {
+      return null;
+    }
+  };
+  const whole = tryParse(text);
+  if (whole) return whole;
+  const lines = text.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const hit = tryParse(lines[i]);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 /* ------------------------------------------------------------ 展示用 */
 
 /** 项目覆盖了多少项；panel tab 的徽标数字。 */
