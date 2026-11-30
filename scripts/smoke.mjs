@@ -1714,6 +1714,47 @@ fs.writeFileSync(localPath, JSON.stringify({
   }
   assert.ok(switchedWs, "宿主换工作区后中央视图没有跟上（轮询没生效）");
 
+  // 切工作区必须作废记忆面板的在途请求。只把 mem 置 null 不够：旧工作区
+  // 的扫描回来时 seq 校验仍会通过，把上一个工作区的文件列表写进新工作区；
+  // 旧请求若一直不回，memLoading 恒为 true，界面永久停在「读取中…」。
+  const src = fs.readFileSync(path.join(ROOT, "src", "main.head.js"), "utf8");
+  assert.match(
+    src,
+    /function resetMemory[\s\S]{0,500}?memSeq \+= 1/,
+    "没有统一的 resetMemory：切工作区不会作废记忆面板的在途请求",
+  );
+  const resets = src.match(/resetMemory\(\)/g) || [];
+  assert.ok(resets.length >= 3, "切换工作区的三条路径都要调用 resetMemory()，实际 " + resets.length);
+  assert.match(
+    src,
+    /async function openMemoryFile[\s\S]{0,600}?const seq = \+\+memSeq/,
+    "openMemoryFile 没有序号守卫：后点先到的正文会被覆盖",
+  );
+  // 轮询覆盖手动选择：lastHostWs 初值是空串，首轮必然判定「宿主变了」。
+  // 用户在那之前手动选了目录，就会被静默拉回宿主目录。判据得是
+  // 「宿主相对用户选择时的那个值变了」。
+  assert.match(
+    src,
+    /let manualBase = ""/,
+    "没有 manualBase：轮询无法区分「宿主变了」和「首轮尚未就绪」",
+  );
+  assert.match(
+    src,
+    /if \(store\.manual\) \{\s*if \(!manualBase\) \{[\s\S]{0,240}?manualBase = ws;\s*return;\s*\}\s*if \(ws === manualBase\) return;/,
+    "syncHostWorkspace 在手动选择期间仍会接管",
+  );
+  assert.match(
+    src,
+    /manualBase = lastHostWs;\s*set\(\{ ws: row\.path, manual: true/,
+    "手动选择时必须钉住 manualBase，否则轮询判不出会话切换",
+  );
+  // 自检最长 70 秒：期间刷新或切工作区，旧结论不能写回新配置。
+  assert.match(
+    src,
+    /async function probeOne[\s\S]{0,700}?const myScan = scanSeq;[\s\S]{0,700}?if \(myScan !== scanSeq\) return;/,
+    "probeOne 没有扫描序号守卫：旧自检结论会回填到新一轮扫描",
+  );
+
   dispose();
   console.log("UI_OK panel/center/settings 渲染通过");
 }

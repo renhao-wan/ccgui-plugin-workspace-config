@@ -1202,6 +1202,9 @@ function assertServerName(name) {
   }
   // 单独的 . / .. 会被当成路径，虽然这里只是拼命令，仍一并挡掉。
   if (name === "." || name === "..") throw new Error("server 名不合法：" + name);
+  // 首字符是 `-` 会被 CLI 当成选项解析：`claude mcp get -x` 里的 `-x` 不是
+  // server 名。中间与末尾的 `-` 是正常写法（my-server），只挡开头。
+  if (name.startsWith("-")) throw new Error("server 名不能以 - 开头（会被当成命令行选项）：" + name);
 }
 
 /** 把 `claude mcp get` 的输出翻成状态。纯函数，便于单测覆盖各分支。 */

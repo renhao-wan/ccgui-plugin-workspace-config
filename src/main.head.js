@@ -581,6 +581,17 @@ export default function activate(ctx) {
   // 只有它真的换了才跟着切换——否则用户手动选的工作区会被每轮轮询拉回去。
   let lastHostWs = "";
   let hostSyncBusy = false;
+  /**
+   * 用户手动选工作区时，宿主当时停在哪个工作区。
+   *
+   * 轮询只靠 `ws !== lastHostWs` 判断「宿主变了」，而 lastHostWs 初值是空串，
+   * 激活后第一轮必然判定为「变了」。如果这期间用户已经手动选了目录，就会被
+   * 静默覆盖回宿主目录，`manual` 这个标记形同不存在。
+   *
+   * 正确的判据是「宿主相对用户选择时的那个工作区变了」：manualBase 在手动
+   * 选择的那一刻钉住，轮询看到宿主离开它就说明真的切了会话，此时才接管。
+   */
+  let manualBase = "";
 
   async function syncHostWorkspace() {
     if (hostSyncBusy) return;
@@ -590,15 +601,32 @@ export default function activate(ctx) {
       // 空值可能只是宿主还没准备好，不能据此清空当前视图。
       if (!ws || ws === lastHostWs) return;
       lastHostWs = ws;
-      // 宿主换了工作区，说明用户在切会话，手动选择到此为止。
+      // 宿主换到了用户手动选的那个，说明切会话过来了，手动状态结束。
       if (ws === store.ws) {
-        if (store.manual) set({ manual: false });
+        if (store.manual) {
+          manualBase = "";
+          set({ manual: false });
+        }
         return;
       }
+      // 手动选择仍有效：宿主还没离开用户选它时的那个工作区。
+      // 这时轮询不接管——等宿主的 workspacePath prop 或真正的会话切换。
+      if (store.manual) {
+        if (!manualBase) {
+          // 用户手动选择时宿主可能还没就绪，基线未知。用此刻看到的值补上，
+          // 本轮不接管（否则就是拿它丢掉用户刚做的选择）。下一轮起判据才成立，
+          // 宿主真换了会话时照样能接管。
+          manualBase = ws;
+          return;
+        }
+        if (ws === manualBase) return;
+      }
+      manualBase = "";
       set({
         ws, manual: false, data: null, error: "", note: "",
-        mem: null, memFile: null, probes: {},
+        probes: {},
       });
+      resetMemory();
       await refresh(ws);
     } finally {
       hostSyncBusy = false;
@@ -611,21 +639,22 @@ export default function activate(ctx) {
     const key = row.id;
     const prev = store.probes[key];
     if (prev && prev.status === "loading") return;
+    // 钉住发起时的那一轮扫描。自检最长 70 秒，期间用户可能刷新或切了工作区，
+    // 回来时结论属于旧配置——写回新行上会挂着上一次的「可用/不可用」。
+    const myScan = scanSeq;
+    const myWs = store.ws;
     set({ probes: Object.assign({}, store.probes, { [key]: { status: "loading" } }) });
+    const write = (value) => {
+      if (myScan !== scanSeq) return;
+      if (myWs !== store.ws) return;
+      set({ probes: Object.assign({}, store.probes, { [key]: value }) });
+    };
     try {
       const res = await runIo(["probe", store.ws, row.id], PROBE_TIMEOUT_MS);
-      set({
-        probes: Object.assign({}, store.probes, {
-          [key]: { status: res.status, detail: res.detail || "", elapsedMs: res.elapsedMs || 0 },
-        }),
-      });
+      write({ status: res.status, detail: res.detail || "", elapsedMs: res.elapsedMs || 0 });
     } catch (err) {
       // 自检失败不等于 server 连不上（可能是脚本本身跑不起来），分开说。
-      set({
-        probes: Object.assign({}, store.probes, {
-          [key]: { status: "error", detail: String((err && err.message) || err), elapsedMs: 0 },
-        }),
-      });
+      write({ status: "error", detail: String((err && err.message) || err), elapsedMs: 0 });
     }
   }
 
@@ -687,6 +716,19 @@ export default function activate(ctx) {
   // 归 Claude 自己维护，插件动它只会破坏索引与正文的一致性。
   let memSeq = 0;
 
+  /**
+   * 换工作区时作废记忆面板的在途请求。
+   *
+   * 光把 `mem` 置 null 不够：旧工作区的扫描回来时 `seq === memSeq` 仍成立，
+   * 会把上一个工作区的文件列表写进新工作区，右侧还能点开读别人的 MEMORY。
+   * 若旧请求一直不回来，`memLoading` 又恒为 true，界面会永久停在「读取中…」。
+   * 三处切换工作区的路径都必须走这里，别再各写一遍 set。
+   */
+  function resetMemory(extra) {
+    memSeq += 1;
+    set(Object.assign({ mem: null, memFile: null, memLoading: false, memFileLoading: false, memError: "" }, extra || null));
+  }
+
   async function loadMemory() {
     const ws = store.ws;
     if (!ws) return;
@@ -712,11 +754,17 @@ export default function activate(ctx) {
   async function openMemoryFile(file) {
     const ws = store.ws;
     if (!ws || !file) return;
+    // 和 loadMemory 共用 memSeq：先点大文件、后点小文件时，小文件的正文先回来，
+    // 大文件的响应再把它覆盖掉——表现为「左边高亮 B，右边正文是 A」。
+    // 换工作区也要能作废这一条（resetMemory 会递增 seq）。
+    const seq = ++memSeq;
     set({ memFileLoading: true, memError: "" });
     try {
       const res = await runIo(["memoryRead", ws, file.path]);
+      if (seq !== memSeq) return;
       set({ memFile: res.file, memFileLoading: false });
     } catch (err) {
+      if (seq !== memSeq) return;
       set({ memFileLoading: false, memError: String((err && err.message) || err) });
     }
   }
@@ -1938,11 +1986,17 @@ export default function activate(ctx) {
         return;
       }
       if (fromProps === store.ws) {
-        if (store.manual) set({ manual: false });
+        if (store.manual) {
+          manualBase = "";
+          set({ manual: false });
+        }
         return;
       }
+      // 宿主主动传来了新工作区：这算一次真正的会话切换，手动选择到此为止。
+      manualBase = "";
       // 换工作区时记忆列表必须一起作废，否则会显示上一个工作区的文件。
-      set({ ws: fromProps, manual: false, data: null, error: "", note: "", mem: null, memFile: null, memError: "", probes: {} });
+      set({ ws: fromProps, manual: false, data: null, error: "", note: "", probes: {} });
+      resetMemory();
       void refresh(fromProps);
     }, [workspacePath]);
     // 切页内页签时回到顶部：换了类别还停在上一类的滚动位置，
@@ -2010,7 +2064,10 @@ export default function activate(ctx) {
                     onClick: () => {
                       if (!row.path) return;
                       // 手动选的工作区在宿主换会话之前一直保留，否则轮询会把它拉回去。
-                      set({ ws: row.path, manual: true, data: null, error: "", note: "", mem: null, memFile: null, memError: "", probes: {} });
+                      // 基线钉在这里：轮询只有发现宿主离开这个值才判定「切了会话」。
+                      manualBase = lastHostWs;
+                      set({ ws: row.path, manual: true, data: null, error: "", note: "", probes: {} });
+                      resetMemory();
                       void refresh(row.path);
                     },
                   },
