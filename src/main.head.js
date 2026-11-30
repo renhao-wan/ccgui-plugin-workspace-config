@@ -120,6 +120,15 @@ const CSS = `
 .wc-mem-tag { flex: none; padding: 0 6px; border-radius: 999px; font-size: 10.5px; line-height: 16px; background: rgba(127,127,127,.1); opacity: .8; }
 .wc-mem-tag-auto { background: rgba(79,140,255,.16); opacity: 1; }
 .wc-mem-tag-project { background: rgba(46,160,67,.16); opacity: 1; }
+/* subagent 记忆在语义上是 auto memory 的延伸：同色系、不同深浅，靠标签文字区分 scope。 */
+.wc-mem-tag-agent-project { background: rgba(79,140,255,.10); opacity: 1; }
+.wc-mem-tag-agent-local { background: rgba(150,120,255,.14); opacity: 1; }
+.wc-mem-tag-agent-user { background: rgba(79,140,255,.10); opacity: 1; }
+/* 自动记忆落点被设置改写时露出来：默认推导下不占位，避免每屏都多一行噪音。 */
+.wc-mem-origin { flex: none; font-size: 10.5px; opacity: .55; padding: 0 6px; border-radius: 999px; border: 1px dashed rgba(127,127,127,.4); white-space: nowrap; }
+.wc-mem-origin-bad { color: #c92a2a; border-color: rgba(201,42,42,.5); }
+/* 子代理名字：等宽、弱化，和标题区分开又不抢主体。 */
+.wc-mem-agent { flex: none; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; opacity: .6; }
 /* 列表和正文是两件事，拉一条细线分开；正文再限制行宽，超宽屏上一行不至于太长。 */
 .wc-mem-detail { min-width: 0; padding-left: 24px; border-left: 1px solid rgba(127,127,127,.12); }
 .wc-mem-body { min-width: 0; max-width: 720px; display: flex; flex-direction: column; gap: 6px; }
@@ -1343,7 +1352,25 @@ export default function activate(ctx) {
 
   // 记忆文件：只读浏览。自动记忆里「CONTEXT.md」这种入口与正文混在一起，
   // 所以列表统一给出来源标签，正文用共用库的 Markdown 渲染（纯节点，不拼 HTML）。
-  const MEM_SOURCE_LABEL = { auto: "自动记忆", project: "项目", user: "个人全局" };
+  const MEM_SOURCE_LABEL = {
+    auto: "自动记忆",
+    "agent-project": "子代理·项目",
+    "agent-local": "子代理·本地",
+    "agent-user": "子代理·全局",
+    project: "项目",
+    user: "个人全局",
+  };
+  // 来源顺序与 config-io 的排序一致；用于说明文案里列举「查了哪几处」。
+  const MEM_AUTO_ORIGIN_LABEL = {
+    slug: "按工作区路径派生",
+    "project-dir-name": "由 CLAUDE_CODE_PROJECT_DIR_NAME 指定",
+    autoMemoryDirectory: "由 settings.json 的 autoMemoryDirectory 指定",
+    "autoMemoryDirectory-ignored": "autoMemoryDirectory 未生效，已回落默认目录",
+  };
+  const MEM_IGNORED_REASON = {
+    untrusted: "工作区未信任，项目设置里的 autoMemoryDirectory 不被采纳",
+    "blocked-reads": "permissions.blockReadsOutsideWorkingDirectories 开启，仓库指定的记忆目录不被读取",
+  };
 
   function formatTime(ms) {
     const d = new Date(Number(ms) || 0);
@@ -1394,6 +1421,9 @@ export default function activate(ctx) {
     },
       h("span", { className: "wc-mem-line1" },
         h("span", { className: "wc-mem-name" }, f.title || f.name),
+        f.agent
+          ? h("span", { className: "wc-mem-agent", title: "子代理：" + f.agent }, f.agent)
+          : null,
         h("span", { className: "wc-mem-tag wc-mem-tag-" + f.source }, MEM_SOURCE_LABEL[f.source] || f.source)
       ),
       h("span", { className: "wc-mem-meta" },
@@ -1410,6 +1440,9 @@ export default function activate(ctx) {
             h("span", { className: "wc-mem-body-title" }, current.title || current.name),
             h("span", { className: "wc-mem-tag wc-mem-tag-" + current.source },
               MEM_SOURCE_LABEL[current.source] || current.source),
+            current.agent
+              ? h("span", { className: "wc-mem-agent" }, current.agent)
+              : null,
             h("span", { className: "wc-mem-body-meta" },
               formatSize(current.size) + " · " + formatTime(current.mtime))
           ),
@@ -1437,6 +1470,34 @@ export default function activate(ctx) {
           mem ? files.length + " 个记忆文件 · 只读" : "记忆文件 · 只读"),
         h("span", { className: "wc-mem-dir", title: mem ? mem.autoDir : undefined },
           mem ? mem.slug : "读取中…"),
+        // 自动记忆的落点可能被设置改写：默认推导之外还有 autoMemoryDirectory
+        // 与 CLAUDE_CODE_PROJECT_DIR_NAME 两种覆盖。不写出来，用户会对着空目录
+        // 以为「没有记忆」，实际是扫错了地方。
+        mem && mem.autoMemory && mem.autoMemory.origin !== "slug"
+          ? h("span", {
+              className: "wc-mem-origin" + (mem.autoMemory.valid && !mem.autoMemory.ignoredBy ? "" : " wc-mem-origin-bad"),
+              title: (() => {
+                const am = mem.autoMemory;
+                if (am.ignoredBy) {
+                  return (MEM_IGNORED_REASON[am.ignoredBy] || "autoMemoryDirectory 未生效")
+                    + "；当前读取的是默认目录：" + mem.autoDir;
+                }
+                if (!am.valid) {
+                  return "autoMemoryDirectory 不是绝对路径（官方要求绝对路径或以 ~/ 开头），"
+                    + "实际落点未经确认；面板按相对工作区解释为：" + mem.autoDir;
+                }
+                return "自动记忆目录：" + mem.autoDir;
+              })(),
+            }, MEM_AUTO_ORIGIN_LABEL[mem.autoMemory.origin] || mem.autoMemory.origin)
+          : null,
+        // 关了 auto memory 时 Claude 既不读也不写，目录里有文件也不生效。
+        // 不提示的话，用户会以为记忆功能坏了。
+        mem && mem.autoMemory && mem.autoMemory.enabled === false
+          ? h("span", {
+              className: "wc-mem-origin wc-mem-origin-bad",
+              title: "autoMemoryEnabled=false 或 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1：Claude 不会读取也不会写入这些记忆",
+            }, "自动记忆已关闭")
+          : null,
         h(Segmented, {
           className: "wc-mem-modes",
           ariaLabel: "显示方式",

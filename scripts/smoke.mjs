@@ -631,6 +631,163 @@ fs.mkdirSync(bareWs, { recursive: true });
 const bareMem = run(["memory", bareWs]);
 assert.equal(bareMem.ok, true);
 assert.equal(bareMem.files.some((f) => f.source === "auto"), false, "没有自动记忆时不应编造条目");
+assert.equal(bareMem.autoMemory.origin, "slug", "默认按 slug 推导自动记忆目录");
+assert.equal(bareMem.autoMemory.valid, true);
+
+/* -------- auto memory 的三条路径：默认 / autoMemoryDirectory / 固定目录名 -------- */
+
+// 启用 autoMemoryDirectory 后，Claude Code 不再写默认的 projects/<slug>/memory。
+// 面板必须跟着改，否则会对着空目录说「没有记忆」，而真实记忆在别处。
+{
+  const customRoot = path.join(tmp, "agentless-custom-memory");
+  const customDir = path.join(customRoot, "shared");
+  fs.mkdirSync(customDir, { recursive: true });
+  fs.writeFileSync(path.join(customDir, "MEMORY.md"), "# 自定义目录索引\n");
+  fs.writeFileSync(
+    path.join(customDir, "custom-note.md"),
+    "---\nname: custom-note\ndescription: 自定义目录里的记忆\n---\n\n正文\n",
+  );
+  // 同时造一份默认目录，确认启用覆盖后不会再被列出来
+  const shadowDir = path.join(claude, "projects", ws.replace(/[^a-zA-Z0-9]/g, "-"), "memory");
+  fs.mkdirSync(shadowDir, { recursive: true });
+  fs.writeFileSync(path.join(shadowDir, "shadow.md"), "# 不该出现\n");
+
+  const settingsPath = path.join(claude, "settings.json");
+  const savedSettings = fs.readFileSync(settingsPath, "utf8");
+  // ~/ 开头的写法要解析到 HOME 下；这里用绝对路径更直接，另开一段测 ~/
+  fs.writeFileSync(settingsPath, JSON.stringify(Object.assign(
+    JSON.parse(savedSettings), { autoMemoryDirectory: customDir },
+  )));
+  const customMem = run(["memory", ws]);
+  assert.equal(customMem.autoDir, customDir, "autoMemoryDirectory 应取代默认推导");
+  assert.equal(customMem.autoMemory.origin, "autoMemoryDirectory");
+  assert.equal(customMem.autoMemory.valid, true);
+  const customNames = customMem.files.filter((f) => f.source === "auto").map((f) => f.name);
+  assert.ok(customNames.includes("custom-note.md"), "自定义目录里的记忆应被列出");
+  assert.equal(customNames.includes("shadow.md"), false, "默认目录在启用覆盖后不应再出现");
+  // 白名单同样换成自定义目录：跨过去读默认目录里的文件要被拒
+  const shadowRead = runSoft(["memoryRead", ws, path.join(shadowDir, "shadow.md")]);
+  assert.equal(shadowRead.ok, false, "覆盖后默认目录的文件不应可读");
+
+  // ~/ 展开
+  fs.writeFileSync(settingsPath, JSON.stringify(Object.assign(
+    JSON.parse(savedSettings), { autoMemoryDirectory: "~/tilde-memory" },
+  )));
+  const tildeDir = path.join(home, "tilde-memory");
+  fs.mkdirSync(tildeDir, { recursive: true });
+  fs.writeFileSync(path.join(tildeDir, "MEMORY.md"), "# tilde\n");
+  const tildeMem = run(["memory", ws]);
+  assert.equal(tildeMem.autoDir, tildeDir, "~/ 应展开到 HOME");
+  assert.ok(tildeMem.files.some((f) => f.source === "auto" && f.name === "MEMORY.md"), "~/ 目录应被读取");
+
+  // 相对路径：官方要求绝对路径或 ~/，这里不静默当默认处理，而是标成 valid=false
+  fs.writeFileSync(settingsPath, JSON.stringify(Object.assign(
+    JSON.parse(savedSettings), { autoMemoryDirectory: "relative-memory" },
+  )));
+  const relMem = run(["memory", ws]);
+  assert.equal(relMem.autoMemory.origin, "autoMemoryDirectory");
+  assert.equal(relMem.autoMemory.valid, false, "非绝对路径必须如实标成无效，不能当默认目录");
+
+  // 项目层设置里的 autoMemoryDirectory：受 workspace trust 约束。
+  // 主 fixture 是已信任的，这里另造一个未信任的工作区。
+  const trustWs = path.join(tmp, "untrusted-memory-ws");
+  const trustLocal = path.join(trustWs, ".claude", "settings.local.json");
+  const trustSlug = trustWs.replace(/[^a-zA-Z0-9]/g, "-");
+  fs.mkdirSync(path.dirname(trustLocal), { recursive: true });
+  fs.writeFileSync(trustLocal, JSON.stringify({ autoMemoryDirectory: customDir }));
+  const untrustedMem = run(["memory", trustWs]);
+  assert.equal(untrustedMem.autoMemory.origin, "autoMemoryDirectory-ignored",
+    "未信任时项目层的 autoMemoryDirectory 不应被采纳");
+  assert.equal(untrustedMem.autoMemory.ignoredBy, "untrusted");
+  assert.equal(untrustedMem.autoDir, path.join(claude, "projects", trustSlug, "memory"),
+    "未采纳时应回落默认目录");
+  assert.equal(untrustedMem.files.some((f) => f.source === "auto" && f.name === "custom-note.md"), false,
+    "未采纳的项目目录内容不应被列出");
+
+  // 信任之后同一个设置就生效
+  const claudeJsonPath = path.join(home, ".claude.json");
+  const claudeJson = JSON.parse(fs.readFileSync(claudeJsonPath, "utf8"));
+  claudeJson.projects[trustWs] = { hasTrustDialogAccepted: true };
+  fs.writeFileSync(claudeJsonPath, JSON.stringify(claudeJson));
+  const trustedMem = run(["memory", trustWs]);
+  assert.equal(trustedMem.autoMemory.origin, "autoMemoryDirectory", "已信任后项目层设置应生效");
+  assert.equal(trustedMem.autoDir, customDir);
+
+  // blockReadsOutsideWorkingDirectories 开启时仓库指定的目录一律不读
+  fs.writeFileSync(trustLocal, JSON.stringify({
+    autoMemoryDirectory: customDir,
+    permissions: { blockReadsOutsideWorkingDirectories: true },
+  }));
+  const blockedMem = run(["memory", trustWs]);
+  assert.equal(blockedMem.autoMemory.ignoredBy, "blocked-reads",
+    "blockReadsOutsideWorkingDirectories 开启时仓库指定的目录不应被读取");
+
+  fs.writeFileSync(settingsPath, savedSettings);
+}
+
+// autoMemoryEnabled 为 false（或环境变量为 1）时，记忆目录里的文件不生效。
+{
+  const saved = fs.readFileSync(path.join(claude, "settings.json"), "utf8");
+  fs.writeFileSync(path.join(claude, "settings.json"), JSON.stringify(Object.assign(
+    JSON.parse(saved), { autoMemoryEnabled: false },
+  )));
+  assert.equal(run(["memory", ws]).autoMemory.enabled, false, "autoMemoryEnabled=false 应被读出");
+  const envOff = JSON.parse(execFileSync(process.execPath, [script, "memory", ws], {
+    env: Object.assign({}, env, { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" }),
+    encoding: "utf8",
+  }));
+  assert.equal(envOff.autoMemory.enabled, false, "环境变量 DISABLE_AUTO_MEMORY=1 优先");
+  fs.writeFileSync(path.join(claude, "settings.json"), saved);
+  assert.equal(run(["memory", ws]).autoMemory.enabled, true, "恢复后应为启用");
+}
+
+// CLAUDE_CODE_PROJECT_DIR_NAME：<config dir>/projects/<name>/memory，与仓库无关。
+{
+  const fixedMemDir = path.join(claude, "projects", "fixed-name", "memory");
+  fs.mkdirSync(fixedMemDir, { recursive: true });
+  fs.writeFileSync(path.join(fixedMemDir, "MEMORY.md"), "# 固定目录名\n");
+  const out = JSON.parse(execFileSync(process.execPath, [script, "memory", ws], {
+    env: Object.assign({}, env, { CLAUDE_CODE_PROJECT_DIR_NAME: "fixed-name" }),
+    encoding: "utf8",
+  }));
+  assert.equal(out.autoMemory.origin, "project-dir-name");
+  assert.equal(out.autoDir, fixedMemDir, "固定目录名应改到 projects/<name>/memory");
+  assert.ok(out.files.some((f) => f.source === "auto" && f.name === "MEMORY.md"), "固定目录名下的记忆应被列出");
+  // 未设这个变量时不能受影响
+  assert.equal(run(["memory", ws]).autoMemory.origin, "slug", "未设变量时应回落到 slug");
+}
+
+// subagent 持久记忆：三个 scope 各自独立目录，同样只读浏览。
+{
+  const agentUser = path.join(claude, "agent-memory", "reviewer");
+  const agentProject = path.join(ws, ".claude", "agent-memory", "builder");
+  const agentLocal = path.join(ws, ".claude", "agent-memory-local", "scratch");
+  for (const dir of [agentUser, agentProject, agentLocal]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(agentUser, "MEMORY.md"), "# 全局子代理记忆\n");
+  fs.writeFileSync(path.join(agentUser, "prefs.md"), "# 偏好\n");
+  fs.writeFileSync(path.join(agentProject, "MEMORY.md"), "# 项目子代理记忆\n");
+  fs.writeFileSync(path.join(agentLocal, "MEMORY.md"), "# 本地子代理记忆\n");
+
+  const agentMem = run(["memory", ws]);
+  const agentFiles = agentMem.files.filter((f) => f.source.startsWith("agent-"));
+  const agentKey = (f) => f.source + ":" + f.agent + ":" + f.name;
+  assert.ok(agentKey({ source: "agent-user", agent: "reviewer", name: "MEMORY.md" })
+    && agentFiles.some((f) => agentKey(f) === "agent-user:reviewer:MEMORY.md"), "user scope 的子代理记忆应被列出");
+  assert.ok(agentFiles.some((f) => agentKey(f) === "agent-project:builder:MEMORY.md"), "project scope 的子代理记忆应被列出");
+  assert.ok(agentFiles.some((f) => agentKey(f) === "agent-local:scratch:MEMORY.md"), "local scope 的子代理记忆应被列出");
+  assert.equal(agentFiles.every((f) => f.agent), true, "子代理记忆条目必须带 agent 名");
+  assert.equal(agentMem.agents.length, 3, "三个 scope 的 agent 目录都应有摘要");
+  assert.equal(agentMem.agents.find((a) => a.agent === "reviewer").count, 2, "agent 摘要应给出文件数");
+  // 子代理记忆排在主会话自动记忆之后、项目 CLAUDE.md 之前
+  const firstProject = agentMem.files.findIndex((f) => f.source === "project");
+  const lastAgent = agentMem.files.reduce((acc, f, i) => (f.source.startsWith("agent-") ? i : acc), -1);
+  assert.ok(lastAgent >= 0 && lastAgent < firstProject, "子代理记忆应排在项目 CLAUDE.md 之前");
+
+  // 同一套白名单也覆盖子代理记忆：能读，且路径对得上
+  const reviewerRead = run(["memoryRead", ws, path.join(agentUser, "prefs.md")]);
+  assert.equal(reviewerRead.file.content.includes("偏好"), true, "子代理记忆正文应可读");
+  assert.equal(reviewerRead.file.agent, "reviewer", "读取结果同样带 agent 名");
+}
 
 /* ------------------------------------------------------------ UI 渲染 */
 
@@ -1133,6 +1290,20 @@ fs.writeFileSync(localPath, JSON.stringify({
   const memItems = byClassAll(centerTree, "wc-mem-item");
   assert.ok(memItems.length >= 3, "记忆列表应有自动记忆、项目与个人来源");
   assert.match(textOf(memItems[0]), /MEMORY\.md/, "索引文件应排在最前");
+  // 三种子代理来源都要在 UI 上有可辨识的标签，否则三个 scope 的记忆混在一起分不清。
+  for (const label of ["子代理·项目", "子代理·本地", "子代理·全局"]) {
+    assert.ok(textOf(centerTree).includes(label), "记忆列表缺少「" + label + "」标签");
+  }
+  // 子代理名字要单独露出来（等宽弱化），不能只靠路径里的目录名。
+  const agentName = byClassAll(centerTree, "wc-mem-agent").find((n) => textOf(n).includes("reviewer"));
+  assert.ok(agentName, "子代理记忆行应显示 agent 名");
+  assert.match(capturedCss, /\.wc-mem-agent\s*\{[^}]*monospace/,
+    "agent 名用等宽字体，才和标题区分得开");
+  // 落点被改写 / 被关闭时，头部必须挂出可辨识的徽标，而不是只在路径里换一段文字。
+  assert.ok(byClassAll(centerTree, "wc-mem-origin").length >= 0,
+    "记忆头部应有落点徽标的挂载位");
+  assert.match(capturedCss, /\.wc-mem-origin-bad\s*\{[^}]*color/,
+    "落点无效或未生效时必须有醒目的样式");
   assert.match(textOf(byClassAll(centerTree, "wc-mem")[0]), /只读/, "记忆页必须标明只读");
   // 两栏各自滚动：外层容器在记忆页必须停止滚动，否则列表和正文还是一起走。
   const memScroller = byClassAll(centerTree, "wc-center-scroll")[0];

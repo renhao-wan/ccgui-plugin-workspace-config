@@ -548,6 +548,188 @@ function memorySlug(ws) {
   return path.resolve(ws).replace(/[^a-zA-Z0-9]/g, "-");
 }
 
+/**
+ * auto memory 的实际落点。默认推导之外还有三种改写，按覆盖关系依次裁决，
+ * 不是并列关系：
+ *
+ *   1. autoMemoryDirectory   显式指定后完全取代默认推导（绝对路径或 ~/ 开头）
+ *   2. CLAUDE_CODE_PROJECT_DIR_NAME  把 <project> 换成固定名，路径变成
+ *                              <config dir>/projects/<name>/memory（v2.1.234+）
+ *   3. 默认                   <config dir>/projects/<slug>/memory
+ *
+ * autoMemoryDirectory 的读取顺序与 Claude Code 的 settings 优先级一致：
+ * 项目 local > 项目 shared > user。项目层的值受 workspace trust 约束，且
+ * blockReadsOutsideWorkingDirectories 开启时仓库指定的目录不被读取——这两种
+ * 情况下我们不能假装知道落点，只能如实标出来。
+ *
+ * 只解析、不创建。界面要能说清「记忆到底存在哪」，否则启用自定义目录后，
+ * 面板会对着空目录说「没有记忆」。
+ */
+function settingsScopes(ws) {
+  return [
+    { scope: "local", file: path.join(ws, PROJECT_SETTINGS_REL) },
+    { scope: "shared", file: path.join(ws, SHARED_SETTINGS_REL) },
+    { scope: "user", file: path.join(CLAUDE_DIR, "settings.json") },
+  ];
+}
+
+/** 按 settings 优先级取第一个出现的单值键；返回 { value, scope } 或 null。 */
+function pickSetting(ws, key) {
+  for (const { scope, file } of settingsScopes(ws)) {
+    const settings = readJson(file);
+    if (settings && Object.prototype.hasOwnProperty.call(settings, key)) {
+      return { value: settings[key], scope };
+    }
+  }
+  return null;
+}
+
+/** 工作区是否被信任：`~/.claude.json` 的 projects[ws].hasTrustDialogAccepted。 */
+function workspaceTrusted(ws) {
+  const config = readJson(CLAUDE_JSON) || {};
+  const entry = findProjectEntry(config, ws);
+  return Boolean(entry && entry.hasTrustDialogAccepted === true);
+}
+
+function resolveAutoMemory(ws) {
+  const picked = pickSetting(ws, "autoMemoryDirectory");
+  const custom = picked && typeof picked.value === "string" ? picked.value.trim() : "";
+
+  if (custom) {
+    const isTilde = custom === "~" || custom.startsWith("~/") || custom.startsWith("~\\");
+    const dir = isTilde ? path.join(HOME, custom.slice(1)) : custom;
+    // 官方要求是绝对路径或 ~/ 开头。写成相对路径时 Claude Code 的行为没有文档，
+    // 这里按相对当前工作区解释，但把 valid 标成 false，界面一并说明。
+    const absolute = path.isAbsolute(dir);
+    // 项目层指定的目录受 workspace trust 约束；blockReadsOutsideWorkingDirectories
+    // 开启时仓库指定的目录一律不读。两种都按「不采用」处理并回落默认推导——
+    // 这不是猜测，官方明确说了不生效。
+    const perms = pickSetting(ws, "permissions");
+    const blockReads = Boolean(
+      perms && perms.value && typeof perms.value === "object"
+      && perms.value.blockReadsOutsideWorkingDirectories === true,
+    );
+    const trusted = workspaceTrusted(ws);
+    const ignoredBy = picked.scope !== "user" && !trusted
+      ? "untrusted"
+      : picked.scope !== "user" && blockReads
+        ? "blocked-reads"
+        : "";
+    if (ignoredBy) {
+      return {
+        dir: path.join(CLAUDE_DIR, "projects", memorySlug(ws), "memory"),
+        origin: "autoMemoryDirectory-ignored",
+        configured: custom,
+        valid: absolute,
+        scope: picked.scope,
+        ignoredBy,
+        explicit: false,
+      };
+    }
+    return {
+      dir: absolute ? path.resolve(dir) : path.resolve(ws, dir),
+      origin: "autoMemoryDirectory",
+      configured: custom,
+      valid: absolute,
+      scope: picked.scope,
+      ignoredBy: "",
+      explicit: true,
+    };
+  }
+
+  const fixedName = String(process.env.CLAUDE_CODE_PROJECT_DIR_NAME || "").trim();
+  if (fixedName) {
+    return {
+      dir: path.join(CLAUDE_DIR, "projects", fixedName, "memory"),
+      origin: "project-dir-name",
+      configured: fixedName,
+      valid: true,
+      scope: "env",
+      ignoredBy: "",
+      explicit: true,
+    };
+  }
+
+  return {
+    dir: path.join(CLAUDE_DIR, "projects", memorySlug(ws), "memory"),
+    origin: "slug",
+    configured: memorySlug(ws),
+    valid: true,
+    scope: "derive",
+    ignoredBy: "",
+    explicit: false,
+  };
+}
+
+/**
+ * 自动记忆是否被关掉。关了之后 Claude 既不读也不写，目录里就算有文件也不生效，
+ * 面板必须说出来——否则用户会以为记忆坏了。
+ * 优先级：环境变量 > 项目 local/shared 的 autoMemoryEnabled > user settings。
+ */
+function autoMemoryEnabled(ws) {
+  if (process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === "1") return false;
+  const picked = pickSetting(ws, "autoMemoryEnabled");
+  return picked ? picked.value !== false : true;
+}
+
+// subagent 持久记忆的三个 scope（subagent frontmatter 写 memory: user|project|local）。
+// 它们在官方文档里明确属于 auto memory：结构同样是 MEMORY.md + topic 文件，
+// 同样受 autoMemoryEnabled / CLAUDE_CODE_DISABLE_AUTO_MEMORY 控制。
+//   user     ~/.claude/agent-memory/<agent>/
+//   project  <repo>/.claude/agent-memory/<agent>/
+//   local    <repo>/.claude/agent-memory-local/<agent>/
+const AGENT_MEMORY_DIRS = [
+  { root: "user", rel: ["agent-memory"] },
+  { root: "project", rel: [".claude", "agent-memory"] },
+  { root: "local", rel: [".claude", "agent-memory-local"] },
+];
+const AGENT_MEMORY_MAX_AGENTS = 40;
+
+/** 枚举 subagent 记忆目录；每个 agent 一个子目录，只取名字用于展示。 */
+function listAgentMemory(ws) {
+  const out = [];
+  const wsAbs = path.resolve(ws);
+  for (const { root, rel } of AGENT_MEMORY_DIRS) {
+    const base = root === "user"
+      ? path.join(CLAUDE_DIR, ...rel)
+      : path.join(wsAbs, ...rel);
+    let entries = [];
+    try {
+      entries = fs.readdirSync(base, { withFileTypes: true });
+    } catch {
+      // 没启用 subagent 记忆是常态
+      continue;
+    }
+    const agents = entries
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name)
+      .sort()
+      .slice(0, AGENT_MEMORY_MAX_AGENTS);
+    for (const agent of agents) {
+      const dir = path.join(base, agent);
+      let files = [];
+      try {
+        files = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const count = files.filter((e) => e.isFile() && e.name.endsWith(".md")).length;
+      out.push({
+        scope: root,
+        agent,
+        dir,
+        // 相对工作区（项目内）/ 相对 HOME（user scope），都兜不住就给绝对路径
+        rel: (() => {
+          const fromRoot = path.relative(root === "user" ? HOME : wsAbs, dir).replace(/\\/g, "/");
+          return fromRoot && !fromRoot.startsWith("..") ? fromRoot : dir.replace(/\\/g, "/");
+        })(),
+        count,
+      });
+    }
+  }
+  return out;
+}
+
 /** 从 frontmatter / 一级标题里取展示用的标题与描述。只读文件开头。 */
 function readMemoryMeta(file) {
   const base = path.basename(file, ".md");
@@ -569,10 +751,13 @@ function readMemoryMeta(file) {
 /**
  * 收集当前工作区相关的全部记忆文件，只读不改。
  *
- * 三类来源：
- *   auto     ~/.claude/projects/<slug>/memory/*.md（Claude 自己维护）
+ * 四类来源：
+ *   auto     auto memory 目录（默认 <config dir>/projects/<slug>/memory，可被
+ *            autoMemoryDirectory 或 CLAUDE_CODE_PROJECT_DIR_NAME 改写，见
+ *            resolveAutoMemory）
+ *   agent    subagent 的持久记忆目录，按 scope 分 user / project / local
  *   project  <ws>/CLAUDE.md、<ws>/.claude/CLAUDE.md，以及上级目录链上的 CLAUDE.md
- *   user     ~/.claude/CLAUDE.md
+ *   user     <config dir>/CLAUDE.md
  *
  * 返回的 path 是绝对路径，随后 memoryRead 会重新收集一遍并只认这个白名单，
  * 所以外部无法借这个动作读任意文件。
@@ -581,7 +766,7 @@ function collectMemory(ws) {
   const files = [];
   const seen = new Set();
 
-  const push = (source, root, file) => {
+  const push = (source, root, file, agent) => {
     const abs = path.resolve(file);
     if (seen.has(abs)) return;
     let st;
@@ -611,6 +796,8 @@ function collectMemory(ws) {
       description: meta.description,
       size: st.size,
       mtime: st.mtimeMs,
+      // 仅 subagent 记忆有；界面用它区分「哪个 agent 的记忆」
+      agent: agent || "",
     });
   };
 
@@ -638,7 +825,10 @@ function collectMemory(ws) {
 
   push("user", CLAUDE_DIR, path.join(CLAUDE_DIR, "CLAUDE.md"));
 
-  const autoDir = path.join(CLAUDE_DIR, "projects", memorySlug(ws), "memory");
+  // 主会话 auto memory。落点由 resolveAutoMemory 裁决，可能已被
+  // autoMemoryDirectory / CLAUDE_CODE_PROJECT_DIR_NAME 改到别处。
+  const auto = resolveAutoMemory(ws);
+  const autoDir = auto.dir;
   try {
     for (const entry of fs.readdirSync(autoDir, { withFileTypes: true })) {
       if (entry.isFile() && entry.name.endsWith(".md")) {
@@ -649,11 +839,43 @@ function collectMemory(ws) {
     // 这个工作区还没有自动记忆，目录不存在是正常的
   }
 
+  // subagent 持久记忆：每个 agent 一个目录，同样收录 MEMORY.md 与 topic 文件。
+  // 它们由 subagent 通过 Read/Write/Edit 写入，和主会话 auto memory 是两套目录。
+  const agents = listAgentMemory(ws);
+  for (const agent of agents) {
+    const source = "agent-" + agent.scope;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(agent.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith(".md")) {
+        push(source, agent.dir, path.join(agent.dir, entry.name), agent.agent);
+      }
+    }
+  }
+
   // 自动记忆里 MEMORY.md 是索引，排最前；其余按修改时间倒序。
-  const order = { auto: 0, project: 1, user: 2 };
+  const order = {
+    auto: 0,
+    "agent-project": 1,
+    "agent-local": 2,
+    "agent-user": 3,
+    project: 4,
+    user: 5,
+  };
   files.sort((a, b) => {
     if (order[a.source] !== order[b.source]) return order[a.source] - order[b.source];
     if (a.source === "auto") {
+      if (a.name === "MEMORY.md") return -1;
+      if (b.name === "MEMORY.md") return 1;
+      return b.mtime - a.mtime;
+    }
+    // subagent 目录里 MEMORY.md 也排最前，其次同一 agent 聚在一起
+    if (a.source.startsWith("agent-")) {
+      if (a.agent !== b.agent) return String(a.agent).localeCompare(String(b.agent));
       if (a.name === "MEMORY.md") return -1;
       if (b.name === "MEMORY.md") return 1;
       return b.mtime - a.mtime;
@@ -666,6 +888,17 @@ function collectMemory(ws) {
     workspace: path.resolve(ws),
     slug: memorySlug(ws),
     autoDir,
+    // 「记忆实际存在哪」是这页最常被问的问题：来源与是否显式覆盖都带出去，
+    // 否则改用 autoMemoryDirectory 之后，面板会对着空目录说「没有记忆」。
+    autoMemory: {
+      origin: auto.origin,
+      configured: auto.configured,
+      valid: auto.valid,
+      scope: auto.scope,
+      ignoredBy: auto.ignoredBy,
+      enabled: autoMemoryEnabled(ws),
+    },
+    agents,
     autoExists: files.some((f) => f.source === "auto"),
     files,
   };
@@ -704,6 +937,7 @@ function readMemory(ws, target) {
       rel: file.rel,
       path: file.path,
       title: file.title,
+      agent: file.agent,
       size: file.size,
       truncated,
       content,

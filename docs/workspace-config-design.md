@@ -181,6 +181,9 @@ effectiveState = projectState === "inherit" ? globalState : projectState
 | `<ws>/.claude/settings.json` | 团队配置（只读，用于展示冲突） |
 | `<ws>/.claude/settings.local.json` | 读写目标 |
 | `~/.claude/projects/<slug>/memory/*.md` | 自动记忆（只读浏览，见 6.5） |
+| `~/.claude/agent-memory/<agent>/*.md` | subagent 的全局持久记忆（`memory: user`），只读 |
+| `<ws>/.claude/agent-memory/<agent>/*.md` | subagent 的项目持久记忆（`memory: project`），只读 |
+| `<ws>/.claude/agent-memory-local/<agent>/*.md` | subagent 的本地持久记忆（`memory: local`），只读 |
 
 ## 6. UI
 
@@ -265,13 +268,41 @@ node config-io.mjs probe <workspace> <serverName>
 
 中央页签左侧导航第 4 项，与三个开关类别用分隔线隔开——它是「看」而不是「改」。
 
-| source | 位置 | 说明 |
-|---|---|---|
-| `auto` | `~/.claude/projects/<slug>/memory/*.md` | Claude 自己维护的自动记忆；`MEMORY.md` 是索引，排最前 |
-| `project` | `<ws>/CLAUDE.md`、`<ws>/.claude/CLAUDE.md`、上级目录链、`<ws>/.claude/rules/*.md` | 项目规则，向上最多 12 层 |
-| `user` | `~/.claude/CLAUDE.md` | 个人全局 |
+记忆不止一种落点。**Claude Code 会自己写入的目录共有六类**，面板全部覆盖：
 
-`<slug>` 由工作区绝对路径里所有非字母数字字符逐一替换成 `-` 得到（`D--projects-plugins-notes-cc-wrapped`）。
+| source | 位置 | 写入者 |
+|---|---|---|
+| `auto` | auto memory 目录，见下方「落点解析」 | 主会话 |
+| `agent-project` | `<ws>/.claude/agent-memory/<agent>/*.md` | subagent（frontmatter `memory: project`） |
+| `agent-local` | `<ws>/.claude/agent-memory-local/<agent>/*.md` | subagent（`memory: local`） |
+| `agent-user` | `~/.claude/agent-memory/<agent>/*.md` | subagent（`memory: user`） |
+| `project` | `<ws>/CLAUDE.md`、`<ws>/.claude/CLAUDE.md`、上级目录链、`<ws>/.claude/rules/*.md` | 用户 |
+| `user` | `<config dir>/CLAUDE.md` | 用户 |
+
+#### 落点解析（auto memory）
+
+`~/.claude/projects/<slug>/memory/` 只是**默认**，不是唯一。真实落点按覆盖关系依次裁决，不是并列：
+
+1. `autoMemoryDirectory`（任一 settings scope）——完全取代默认推导，值须为绝对路径或以 `~/` 开头
+2. `CLAUDE_CODE_PROJECT_DIR_NAME`——把 `<project>` 换成固定名，路径变为 `<config dir>/projects/<name>/memory`
+3. 默认——`<config dir>/projects/<slug>/memory`，`<slug>` 是工作区绝对路径里所有非字母数字字符逐一替换成 `-`
+
+`autoMemoryDirectory` 的读取按 settings 优先级（项目 local > 项目 shared > user），并且**项目层设的值受两道闸约束**：
+
+| 闸 | 条件 | 结果 |
+|---|---|---|
+| 工作区信任 | `~/.claude.json` 的 `projects[<ws>].hasTrustDialogAccepted !== true` | 项目层设置不采纳，回落默认目录 |
+| `blockReadsOutsideWorkingDirectories` | 该权限开启 | 仓库指定的目录**既不读也不写**，回落默认目录 |
+
+被闸掉时 `origin` 变成 `autoMemoryDirectory-ignored`，界面标「autoMemoryDirectory 未生效，已回落默认目录」并把原因写进 title。这不是猜——官方明确说了不生效，装作知道落点只会让用户对着空目录以为记忆丢了。
+
+写成相对路径时官方没有定义行为，面板按相对工作区解释，但标 `valid: false` 并在界面上说明「实际落点未经确认」。
+
+另外 `autoMemoryEnabled: false` 或 `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` 一旦生效，**目录里就算有文件也不生效**（Claude 既不读也不写，subagent 的 `memory` 字段同时失灵）。面板头部挂「自动记忆已关闭」徽标，避免用户误判成记忆坏了。
+
+#### subagent 记忆
+
+`agent-memory*` 三处与主会话 auto memory 是**两套独立目录**，但结构一致（`MEMORY.md` 索引 + topic 文件，同样只加载前 200 行 / 25KB），同样受 `autoMemoryEnabled` 控制。它们在列表里排在主会话自动记忆之后、项目 CLAUDE.md 之前，按 agent 名聚在一起，条目上单列 agent 名（等宽弱化），标签区分 `子代理·项目 / 子代理·本地 / 子代理·全局`。每个 agent 目录最多枚举 40 个。
 
 链路仍是 `exec:node`，新增两个只读动作：
 
@@ -301,8 +332,11 @@ node config-io.mjs memoryRead <workspace> <path> 读正文
 7. 工作区信任与 `/mcp` 开关存在 `~/.claude.json`，本插件只读不写：能解释「为什么批准了没连上」，但不能替用户在面板里翻这两个开关（写全局违反本插件的边界）
 8. MCP 连接自检要启动 server 进程，因此只能手动触发；一次只测一个 server，没有「全部检测」（那等价于 `claude mcp list`，实测 32 秒）
 9. 宿主不主动通知工作区变化，中央页签靠 2.5 秒轮询；切换会话后最多有一个轮询周期的延迟
+10. 记忆落点只看**磁盘上的配置推断**，不看会话内实际加载结果。`/memory` 的开关写进 user settings、`/context` 的加载明细都不在配置里；两者与推断不一致时，面板不会自我修正
+11. `autoMemoryDirectory` 写在 `--settings` 传入的文件或 managed settings（policy）时不参与解析——插件只读 user / 项目 local / 项目 shared 三层
+12. 插件提供的 subagent 也可以声明 `memory`，但其目录与手动放置的 agent 相同，面板不区分来源
 
 ## 8. 测试
 
 - 18 条纯逻辑单测：三态读写、技能四态往返与 `unknown` 只读、`.mcp.json` 审批（拒绝优先、名单互斥、总开关语义）、`mcpBlockReason` 五道闸的优先级与信任只挡批准侧、空键清理、保留非托管键、生效态
-- 349 项冒烟检查：临时 HOME + 真实落盘脚本，覆盖 scan / set / 再 scan / 还原，并断言全局文件未被修改；技能四态与 `.mcp.json` 审批包含「待审批的 server 不显示成生效」「name-only 不被改写」「总开关开着时 pending 如实回报」等回归断言；另含坏 JSON 文件拒绝写入、审批名单残留可清理、`CLAUDE_CONFIG_DIR` 生效、frontmatter `name` 覆盖目录名四组用例；**信任层与 `/mcp` 开关**一组覆盖「未信任 + 已批准 → untrusted / off / 有 warn 诊断」「已信任 → 连上」「`/mcp` 关闭 → runtime-disabled」「拒绝不受信任影响」「全局禁用压过一切」「汇总 info 只出一条」；**MCP 连接自检**一组用假 CLI（`fake-bin/claude` + `claude.cmd`）覆盖五种 Status 输出与无法识别的状态，并用 9 个危险 server 名验证命令注入防护、6 个合法名确认不误伤；**工作区跟随**一组让 `ctx.workspace.getMetadata()` 换一个目录，断言中央视图在一个轮询周期内跟上（把轮询关掉这条会失败，避免假绿）；记忆动作包含 slug 派生、三类来源、索引排序、白名单外拒读、空工作区兜底。另用 fake-react 真实渲染右侧面板、中央页签与设置页，包含团队层 fixture、五档按钮与**自绘**下拉（断言不是原生 select、菜单 CSS 必须是绝对定位浮层而不是行内展开、展开五档、当前项高亮、再点收起，「仅名称/仅手动」必须带解释性 title）、**Toast 实色底**（读注入的 CSS 字符串，禁止半透明底）、审批控件写盘、**未信任时灰点 + 徽标 + title 三处都要说出来**、诊断识别与清理、生效链路展开、自检按钮文案与「无 CLI 时如实降级、有结果后改口重测」、页签固定位置与切换归顶、左导航切换与覆盖数徽标、顶部区收起/展开、记忆列表与 Markdown 正文渲染、**记忆两栏独立滚动**（外层 `wc-scroll-fixed` + 两栏 `overflow-y: auto`，去掉外层换成普通滚动时断言会失败）、**三选一显示模式**（分栏 / 仅列表 / 仅正文，点当前模式回分栏，不存在收空）、**首次进入与读完后的界面结构一致**（还没读完时头部和模式控件已在）、**类别导航收起后仍能切类别**（拿掉窄栏里的类目项时断言会失败）、**类别导航收起状态持久化**。检查项数由 `assert` 计数包装统计，不再手写
+- 397 项冒烟检查：临时 HOME + 真实落盘脚本，覆盖 scan / set / 再 scan / 还原，并断言全局文件未被修改；技能四态与 `.mcp.json` 审批包含「待审批的 server 不显示成生效」「name-only 不被改写」「总开关开着时 pending 如实回报」等回归断言；另含坏 JSON 文件拒绝写入、审批名单残留可清理、`CLAUDE_CONFIG_DIR` 生效、frontmatter `name` 覆盖目录名四组用例；**记忆落点**一组覆盖默认 slug、`autoMemoryDirectory`（绝对路径 / `~/` 展开 / 相对路径标无效）、覆盖后默认目录不再被读取、`CLAUDE_CODE_PROJECT_DIR_NAME` 固定名、项目层设置未信任时回落默认目录并标 `ignoredBy=untrusted`、信任后同一设置生效、`blockReadsOutsideWorkingDirectories` 开启时回落、`autoMemoryEnabled=false` 与环境变量的关闭提示；**subagent 记忆**一组覆盖三个 scope 的目录枚举、agent 名与文件数摘要、排序位置、白名单可读与跨目录拒读；**信任层与 `/mcp` 开关**一组覆盖「未信任 + 已批准 → untrusted / off / 有 warn 诊断」「已信任 → 连上」「`/mcp` 关闭 → runtime-disabled」「拒绝不受信任影响」「全局禁用压过一切」「汇总 info 只出一条」；**MCP 连接自检**一组用假 CLI（`fake-bin/claude` + `claude.cmd`）覆盖五种 Status 输出与无法识别的状态，并用 9 个危险 server 名验证命令注入防护、6 个合法名确认不误伤；**工作区跟随**一组让 `ctx.workspace.getMetadata()` 换一个目录，断言中央视图在一个轮询周期内跟上（把轮询关掉这条会失败，避免假绿）；记忆动作包含 slug 派生、三类来源、索引排序、白名单外拒读、空工作区兜底。另用 fake-react 真实渲染右侧面板、中央页签与设置页，包含团队层 fixture、五档按钮与**自绘**下拉（断言不是原生 select、菜单 CSS 必须是绝对定位浮层而不是行内展开、展开五档、当前项高亮、再点收起，「仅名称/仅手动」必须带解释性 title）、**Toast 实色底**（读注入的 CSS 字符串，禁止半透明底）、审批控件写盘、**未信任时灰点 + 徽标 + title 三处都要说出来**、诊断识别与清理、生效链路展开、自检按钮文案与「无 CLI 时如实降级、有结果后改口重测」、页签固定位置与切换归顶、左导航切换与覆盖数徽标、顶部区收起/展开、记忆列表与 Markdown 正文渲染、**记忆两栏独立滚动**（外层 `wc-scroll-fixed` + 两栏 `overflow-y: auto`，去掉外层换成普通滚动时断言会失败）、**三选一显示模式**（分栏 / 仅列表 / 仅正文，点当前模式回分栏，不存在收空）、**首次进入与读完后的界面结构一致**（还没读完时头部和模式控件已在）、**类别导航收起后仍能切类别**（拿掉窄栏里的类目项时断言会失败）、**类别导航收起状态持久化**。检查项数由 `assert` 计数包装统计，不再手写
