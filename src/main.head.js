@@ -282,6 +282,20 @@ ${markdownCss("wc", {
 /* MCP 连接自检：和审批同一种朴素长相，只靠文字区分结果 */
 .wc-probe { display: flex; align-items: center; gap: 5px; }
 .wc-probe-dot { font-size: 10.5px; line-height: 16px; padding: 0 7px; border-radius: 999px; background: rgba(127,127,127,.12); opacity: .8; white-space: nowrap; cursor: default; }
+/* 插件展开后的版本信息：键值表 + 更新命令。只在中央视图展开态出现。 */
+.wc-facts { margin: 8px 0 4px; padding: 10px 12px; border-radius: 9px; background: rgba(127,127,127,.05); }
+.wc-fact-list { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 0 0 10px; }
+.wc-fact { display: contents; }
+.wc-fact dt { font-size: 11.5px; opacity: .55; }
+.wc-fact dd { margin: 0; font-size: 12px; }
+.wc-fact-note { margin: 0 0 6px; font-size: 11.5px; opacity: .6; }
+.wc-cmd { display: inline-block; margin: 0 0 8px; padding: 4px 8px; border-radius: 6px; background: rgba(127,127,127,.12); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; user-select: text; }
+/* 技能 / 命令正文预览。和记忆正文同一套排版，只是高度收一点，别把列表顶太远。 */
+.wc-doc { margin: 8px 0 4px; padding: 10px 12px; border-radius: 9px; background: rgba(127,127,127,.05); }
+.wc-doc-path { margin: 0 0 8px; font-size: 11px; opacity: .5; user-select: text; word-break: break-all; }
+.wc-doc-warn { margin: 0 0 8px; font-size: 11.5px; opacity: .7; }
+.wc-doc-empty { margin: 8px 0 4px; font-size: 12px; opacity: .55; }
+.wc-doc-md { max-height: 360px; overflow-y: auto; }
 .wc-probe-connected { color: #2f9e44; opacity: 1; }
 .wc-probe-failed, .wc-probe-error, .wc-probe-timeout { color: #d9534f; opacity: 1; }
 .wc-probe-btn { font: inherit; font-size: 10.5px; padding: 1px 6px; border: 1px solid rgba(127,127,127,.24); border-radius: 6px; background: transparent; color: inherit; cursor: pointer; opacity: .6; white-space: nowrap; }
@@ -391,7 +405,7 @@ ${feedbackCss("wc", {
 export default function activate(ctx) {
   const { createElement: h, useEffect, useState, useRef } = ctx.react;
 
-  const store = { ws: "", manual: false, data: null, loading: false, error: "", note: "", busy: "", activeKind: "plugin", query: "", onlyOverridden: false, settings: {}, showDesc: false, headCollapsed: true, navCollapsed: false, mem: null, memFile: null, memLoading: false, memFileLoading: false, memError: "", probes: {} };
+  const store = { ws: "", manual: false, data: null, loading: false, error: "", note: "", busy: "", activeKind: "plugin", query: "", onlyOverridden: false, settings: {}, showDesc: false, headCollapsed: true, navCollapsed: false, mem: null, memFile: null, memLoading: false, memFileLoading: false, memError: "", probes: {}, docs: {} };
   const subs = new Set();
 
   // 反馈网络层来自共用库：endpoint 与 pluginId 都只从常量来，
@@ -551,6 +565,8 @@ export default function activate(ctx) {
     const seq = ++scanSeq;
     // 自检结果只对「扫描时的配置」成立；重新扫描就得作废，
     // 否则改完审批后旧结论会一直挂在行上。
+    // 正文预览不在这里清：它读的是文件内容，和本次扫描结果无关，
+    // 每次刷新都作废会让展开过的行重新读一遍盘。
     set({ loading: true, error: "", probes: {} });
     try {
       const data = await runIo(["scan", ws], SCAN_TIMEOUT_MS);
@@ -751,6 +767,39 @@ export default function activate(ctx) {
     }
   }
 
+  /**
+   * 预览缓存的键。
+   *
+   * 不能用 `rel`：它只是「工作区内的相对路径」，个人与插件来源本来就没有，
+   * 84 个条目会共用同一个空串槽位。绝对路径才是每份文件唯一的标识，且它
+   * 同时是 readDoc 的入参——键与请求参数一致，不会出现「键说 A、请求读 B」。
+   */
+  function docKey(row) {
+    return String(row.path || "") + "|" + String(row.kind || "");
+  }
+
+  async function loadDoc(row) {
+    const ws = store.ws;
+    if (!ws || !row) return;
+    // 个人与插件来源不在工作区里，但它们在白名单内、后端读得到。
+    // 只有完全没有 path 的条目（理论上不存在）才不该发请求。
+    const target = row.path || "";
+    if (!target) return;
+    const key = docKey(row);
+    if (store.docs[key]) return;
+    set({ docs: Object.assign({}, store.docs, { [key]: { loading: true } }) });
+    try {
+      const res = await runIo(["doc", ws, target]);
+      set({ docs: Object.assign({}, store.docs, { [key]: { loading: false, doc: res.doc } }) });
+    } catch (err) {
+      set({
+        docs: Object.assign({}, store.docs, {
+          [key]: { loading: false, error: String((err && err.message) || err) },
+        }),
+      });
+    }
+  }
+
   async function openMemoryFile(file) {
     const ws = store.ws;
     if (!ws || !file) return;
@@ -851,11 +900,37 @@ export default function activate(ctx) {
     return word;
   }
 
+  /**
+   * 版本的显示形态。有的插件按 git commit 分发、版本号本身就是一串 sha，
+   * 原样显示但缩到 7 位，再长就会把整行撑开。
+   */
+  function versionLabel(row) {
+    const v = String(row.version || "").trim();
+    if (!v) return "";
+    return /^[0-9a-f]{12,}$/i.test(v) ? "v" + v.slice(0, 7) : "v" + v;
+  }
+
+  /**
+   * 市场缓存的本地状态。
+   *
+   * 只说读得到的事实：「没拉取过远端」还是「本地与最近一次拉取同位」。
+   * **不**说「有新版本」——那需要联网比对市场清单，本面板不做；而且即使
+   * 本地落后，也可能只是别人的 README 改了一行。
+   */
+  function marketLabel(row) {
+    const m = row.market;
+    if (!m) return "";
+    if (!m.fetched) return "未拉取过远端";
+    if (m.synced) return "已同步（" + m.remote + "）";
+    if (m.local && m.remote) return "本地 " + m.local + " · 远端 " + m.remote;
+    return "已拉取过远端";
+  }
+
   function metaOf(row, compact) {
     const team = teamNote(row, compact);
     if (row.kind === "plugin") {
       const g = row.globalState === "on" ? "全局启用" : row.globalState === "off" ? "全局禁用" : "全局未记录";
-      return ["插件", row.marketplace || "未知市场", g, team, row.installed ? "" : "未安装"]
+      return ["插件", row.marketplace || "未知市场", versionLabel(row), g, team, row.installed ? "" : "未安装"]
         .filter(Boolean).join(" · ");
     }
     if (row.kind === "mcp") {
@@ -1223,7 +1298,69 @@ export default function activate(ctx) {
     });
     return h("div", { className: "wc-flow" },
       h("div", { className: "wc-flow-chain" }, chain),
-      h("p", { className: "wc-flow-note" }, flowNote(row))
+      h("p", { className: "wc-flow-note" }, flowNote(row)),
+      row.kind === "plugin" ? h(PluginFacts, { row }) : null
+    );
+  }
+
+  /**
+   * 插件的版本与市场状态。只在展开时出现，侧栏那点空间放不下。
+   *
+   * 市场状态只说读得到的事实：「有没有拉取过远端」「本地/远端各是哪个 commit」。
+   * 算不出落后几个提交，也**不判断有没有新版本**——那需要联网比对市场清单。
+   */
+  function PluginFacts({ row }) {
+    if (!row.installed) return null;
+    const facts = [
+      ["版本", versionLabel(row) || "未记录"],
+      ["安装时间", formatIsoTime(row.installedAt) || "未记录"],
+      ["最后更新", formatIsoTime(row.lastUpdated) || "未记录"],
+      ["市场", row.marketplace || "未知"],
+      ["市场缓存", marketLabel(row) || "不适用"],
+    ];
+    const updateCmd = "claude plugin update " + row.id;
+    return h("div", { className: "wc-facts" },
+      h("dl", { className: "wc-fact-list" },
+        facts.map(([k, v]) => h("div", { className: "wc-fact", key: k },
+          h("dt", null, k),
+          h("dd", null, v)
+        ))
+      ),
+      h("p", { className: "wc-fact-note" },
+        "更新需要在终端里执行（本面板不执行，它改的是全局安装）："),
+      h("code", { className: "wc-cmd", title: "选中即可复制" }, updateCmd),
+      h("p", { className: "wc-fact-note" },
+        "是否有新版本要联网比对市场清单，本面板不查；市场状态只反映本地缓存与最近一次拉取。")
+    );
+  }
+
+  /**
+   * 技能 / 命令正文预览。只读，和记忆浏览同一个原则：文件由用户维护，
+   * 面板只负责看见它，不负责改它。
+   *
+   * 按需加载：展开才发一次 doc 请求，不然一页几十个技能会把子进程打满。
+   * 结果缓存在 store.docs 里，同一行反复展开不重复读盘。
+   */
+  function DocPreview({ row }) {
+    // 订阅 store：loadDoc 完成后靠 set() 通知重渲染。只靠父组件重渲染是
+    // 隐式依赖——任何无关的 set() 都会顺带刷新，看着能用但说不清为什么。
+    useStore();
+    const key = docKey(row);
+    useEffect(() => {
+      if (!row.path) return;
+      if (store.docs[key]) return;
+      void loadDoc(row);
+    }, [key]);
+    const now = store.docs[key];
+    if (!row.path) return h("p", { className: "wc-doc-empty" }, "这个条目没有可读的正文路径。");
+    if (!now || now.loading) return h("p", { className: "wc-doc-empty" }, "读取中…");
+    if (now.error) return h("p", { className: "wc-doc-empty" }, "读不到：" + now.error);
+    if (!now.doc) return h("p", { className: "wc-doc-empty" }, "读取中…");
+    const doc = now.doc;
+    return h("div", { className: "wc-doc" },
+      h("p", { className: "wc-doc-path", title: "只读；修改请用编辑器打开此文件" }, doc.path),
+      doc.truncated ? h("p", { className: "wc-doc-warn" }, "文件较大，只显示前 512 KB。") : null,
+      h("div", { className: "wc-doc-md wc-md" }, renderMarkdown(h, doc.content || "", { prefix: "wc" }))
     );
   }
 
@@ -1290,7 +1427,10 @@ export default function activate(ctx) {
               row.kind === "mcp" && !compact ? h(ProbeSeg, { row: v }) : null
             )
       ),
-      open && expandable ? h(Flow, { row }) : null
+      open && expandable ? h(Flow, { row }) : null,
+      open && expandable && (row.kind === "skill" || row.kind === "command")
+        ? h(DocPreview, { row })
+        : null
     );
   }
 
@@ -1497,6 +1637,19 @@ export default function activate(ctx) {
     const pad = (n) => (n < 10 ? "0" + n : String(n));
     return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate())
       + " " + pad(d.getHours()) + ":" + pad(d.getMinutes());
+  }
+
+  /**
+   * installed_plugins.json 里的 ISO 时间串 → 可读文案。
+   *
+   * 不能直接 `formatTime(Date.parse(x))`：formatTime 内部是 `Number(ms) || 0`，
+   * NaN 会被折成 0，于是缺字段时显示成「1970-01-01 08:00」，`|| "未记录"`
+   * 那个兜底永远不触发。日期解析失败要在这里挡掉。
+   */
+  function formatIsoTime(iso) {
+    if (typeof iso !== "string" || !iso.trim()) return "";
+    const ms = Date.parse(iso);
+    return Number.isFinite(ms) ? formatTime(ms) : "";
   }
 
   // 列表里只留日期：带时分就会在窄列里被省略号吃掉，反而不如不给。
@@ -1995,7 +2148,7 @@ export default function activate(ctx) {
       // 宿主主动传来了新工作区：这算一次真正的会话切换，手动选择到此为止。
       manualBase = "";
       // 换工作区时记忆列表必须一起作废，否则会显示上一个工作区的文件。
-      set({ ws: fromProps, manual: false, data: null, error: "", note: "", probes: {} });
+      set({ ws: fromProps, manual: false, data: null, error: "", note: "", probes: {}, docs: {} });
       resetMemory();
       void refresh(fromProps);
     }, [workspacePath]);
@@ -2066,7 +2219,7 @@ export default function activate(ctx) {
                       // 手动选的工作区在宿主换会话之前一直保留，否则轮询会把它拉回去。
                       // 基线钉在这里：轮询只有发现宿主离开这个值才判定「切了会话」。
                       manualBase = lastHostWs;
-                      set({ ws: row.path, manual: true, data: null, error: "", note: "", probes: {} });
+                      set({ ws: row.path, manual: true, data: null, error: "", note: "", probes: {}, docs: {} });
                       resetMemory();
                       void refresh(row.path);
                     },

@@ -247,9 +247,147 @@ function installedPlugins() {
     map[id] = {
       installPath: pick && pick.installPath ? pick.installPath : "",
       scopes: list.map((e) => e && e.scope).filter(Boolean),
+      // 版本信息就在这份文件里，不需要联网。有的插件（按 git commit 分发的那种）
+      // 版本号就是一串 sha，照样原样显示，不猜它是「1.0.0」。
+      version: pick && typeof pick.version === "string" ? pick.version : "",
+      installedAt: pick && typeof pick.installedAt === "string" ? pick.installedAt : "",
+      lastUpdated: pick && typeof pick.lastUpdated === "string" ? pick.lastUpdated : "",
     };
   }
   return map;
+}
+
+/**
+ * 每个已配置 marketplace 的 git 本地状态。
+ *
+ * 直接读 `.git/` 下的元数据文件，**不起 git 子进程**：实测单次 git 约 140ms，
+ * 8 个市场各跑 3 条命令会让扫描从 0.2s 涨到 2~3s，而这份信息只是展示用。
+ * 读文件这条路 8 个市场合计约 5ms。
+ *   .git/HEAD               → 本地当前分支（或 detached 的 commit）
+ *   .git/refs/heads/<ref>   → 本地 commit；新克隆可能压在 packed-refs 里
+ *   .git/FETCH_HEAD         → 最近一次 fetch 下来的远端 commit
+ *
+ * 能给出「有没有拉取过远端」「本地/远端各自是哪个 commit」。
+ * **给不出「落后几个提交」**——那要遍历 git 提交图，非起子进程不可，
+ * 代价与收益不成比例。界面据此显示「已拉取过 / 未拉取过」，不冒充知道新旧。
+ */
+function readGitHead(dir) {
+  const gitDir = path.join(dir, ".git");
+  const read = (rel) => {
+    try {
+      return fs.readFileSync(path.join(gitDir, rel), "utf8").trim();
+    } catch {
+      return "";
+    }
+  };
+  const headRaw = read("HEAD");
+  if (!headRaw) return null;
+  let local = "";
+  if (headRaw.startsWith("ref: ")) {
+    const ref = headRaw.slice(5).trim();
+    local = read(ref);
+    if (!local) {
+      // 新克隆的仓库 ref 会被压进 packed-refs，格式是 "<sha> <ref>"。
+      const packed = read("packed-refs");
+      for (const line of packed.split(/\r?\n/)) {
+        if (line.startsWith("#") || !line.trim()) continue;
+        const parts = line.trim().split(/\s+/);
+        if (parts[1] === ref) { local = parts[0]; break; }
+      }
+    }
+  } else {
+    local = headRaw; // detached HEAD，内容就是 commit
+  }
+  // FETCH_HEAD 每行形如 "<sha>\t\t<url>\t<branch>"。
+  const fetchLine = read("FETCH_HEAD").split(/\r?\n/).find((l) => l.trim()) || "";
+  const remote = fetchLine.split(/\s+/)[0] || "";
+  return {
+    local: local ? local.slice(0, 12) : "",
+    remote: remote ? remote.slice(0, 12) : "",
+    fetched: Boolean(remote),
+    // 本地与远端同位 → 极可能是最新的。只两者都读得到时才下这个结论。
+    synced: Boolean(local && remote && local.slice(0, 40) === remote.slice(0, 40)),
+  };
+}
+
+function marketplacePrices() {
+  const base = path.join(CLAUDE_DIR, "plugins", "marketplaces");
+  const out = new Map();
+  let names = [];
+  try {
+    names = fs.readdirSync(base, { withFileTypes: true })
+      .filter((e) => e.isDirectory())
+      .map((e) => e.name);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    const info = readGitHead(path.join(base, name));
+    if (info) out.set(name, info);
+  }
+  return out;
+}
+
+/* ---------------- 技能 / 命令的收集 ----------------
+ *
+ * scan 要的是「每个来源各一条」用于展示，readDoc 要的是「全部可读路径」用于白名单。
+ * 两者必须用同一份收集逻辑：各写一份的话，界面列出来的文件和能点开预览的文件
+ * 迟早对不上，用户就会遇到「列表里有、点开说不存在」。 */
+
+function pluginPairs(installed) {
+  return Object.entries(installed)
+    .filter(([, info]) => info && info.installPath)
+    .map(([id, info]) => {
+      const at = id.lastIndexOf("@");
+      return { pluginName: at > 0 ? id.slice(0, at) : id, installPath: info.installPath };
+    });
+}
+
+function dedupeByPath(entries) {
+  const seen = new Set();
+  return entries.filter((e) => {
+    const key = path.resolve(e.path).toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function collectSkillEntries(ws, installed, nestedClaudeDirs) {
+  const out = [];
+  out.push(...listSkillDirs(path.join(CLAUDE_DIR, "skills"), "personal"));
+  out.push(...listSkillDirs(path.join(ws, ".claude", "skills"), "project"));
+  for (const dir of nestedClaudeDirs) {
+    out.push(...listSkillDirs(path.join(dir, "skills"), "project"));
+  }
+  for (const { pluginName, installPath } of pluginPairs(installed)) {
+    out.push(...listSkillDirs(path.join(installPath, "skills"), "plugin", pluginName));
+  }
+  // 同名技能可能从多个嵌套目录冒出来；按绝对路径去重，免得同一份文件被列两次。
+  return dedupeByPath(out);
+}
+
+function collectCommandEntries(ws, installed, nestedClaudeDirs) {
+  const out = [];
+  out.push(...listCommandFiles(path.join(CLAUDE_DIR, "commands"), "personal"));
+  out.push(...listCommandFiles(path.join(ws, ".claude", "commands"), "project"));
+  for (const dir of nestedClaudeDirs) {
+    out.push(...listCommandFiles(path.join(dir, "commands"), "project"));
+  }
+  for (const { pluginName, installPath } of pluginPairs(installed)) {
+    out.push(...listCommandFiles(path.join(installPath, "commands"), "plugin", pluginName));
+  }
+  return dedupeByPath(out);
+}
+
+/** readDoc 的白名单：当前工作区里所有技能与命令文件。 */
+function scanDocSources(ws) {
+  const installed = installedPlugins();
+  const nested = findNestedClaudeDirs(ws, NEST_MAX_DEPTH);
+  return [
+    ...collectSkillEntries(ws, installed, nested).map((s) => ({ ...s, kind: "skill" })),
+    ...collectCommandEntries(ws, installed, nested).map((c) => ({ ...c, kind: "command" })),
+  ];
 }
 
 /** 插件 .mcp.json 有两种写法：{ mcpServers: { name: cfg } } 和扁平的 { name: cfg }。 */
@@ -355,6 +493,8 @@ function scan(ws) {
   for (const id of Object.keys(installed)) pluginIds.add(id);
 
   const plugins = [];
+  // 所有市场状态一次算完，插件多时不会重复 spawn git。
+  const markets = marketplacePrices();
   for (const id of [...pluginIds].sort()) {
     const at = id.lastIndexOf("@");
     const name = at > 0 ? id.slice(0, at) : id;
@@ -362,14 +502,21 @@ function scan(ws) {
     const enabled = globalSettings.enabledPlugins && globalSettings.enabledPlugins[id];
     const globalState = enabled === false ? "off" : enabled === true ? "on" : "unknown";
     const projectState = getPluginState(projectLayer, id);
+    const info = installed[id];
     plugins.push({
       kind: "plugin",
       id,
       name,
       marketplace,
-      installed: Boolean(installed[id]),
-      installPath: installed[id] ? installed[id].installPath : "",
-      description: installed[id] ? pluginDescription(installed[id].installPath) : "",
+      installed: Boolean(info),
+      installPath: info ? info.installPath : "",
+      description: info ? pluginDescription(info.installPath) : "",
+      version: info ? info.version : "",
+      installedAt: info ? info.installedAt : "",
+      lastUpdated: info ? info.lastUpdated : "",
+      // 市场缓存的 git 状态（只读）。null 表示该市场不是 git 仓库或读不到。
+      // 它只说明「有没有拉取过远端、本地/远端各是哪个 commit」，不代表有没有新版。
+      market: installed[id] ? (markets.get(marketplace) || null) : null,
       globalState,
       projectState,
       // 面板只能写 local；shared 是被仓库共享的团队配置，单独列出以便界面说明「跟随」会落到哪一层。
@@ -486,33 +633,10 @@ function scan(ws) {
 
   /* ---------------- skills ---------------- */
 
-  const skills = [];
-  skills.push(...listSkillDirs(path.join(CLAUDE_DIR, "skills"), "personal"));
-  skills.push(...listSkillDirs(path.join(ws, ".claude", "skills"), "project"));
-
   // 嵌套 .claude：官方支持子目录里的技能与命令（monorepo 常见）。
-  // 根目录的 .claude 已经在上面扫过，这里按路径去重。
+  // 根目录的 .claude 在 collectXxxEntries 里先扫，这里只补子目录，按路径去重。
   const nestedClaudeDirs = findNestedClaudeDirs(ws, NEST_MAX_DEPTH);
-  for (const dir of nestedClaudeDirs) {
-    skills.push(...listSkillDirs(path.join(dir, "skills"), "project"));
-  }
-
-  for (const [id, info] of Object.entries(installed)) {
-    if (!info.installPath) continue;
-    const at = id.lastIndexOf("@");
-    const pluginName = at > 0 ? id.slice(0, at) : id;
-    skills.push(...listSkillDirs(path.join(info.installPath, "skills"), "plugin", pluginName));
-  }
-
-  // 同名技能可能从多个嵌套目录冒出来；按「名字 + 绝对路径」去重，
-  // 免得同一份文件被列两次。
-  const seenSkillPath = new Set();
-  const uniqueSkills = skills.filter((s) => {
-    const key = path.resolve(s.path).toLowerCase();
-    if (seenSkillPath.has(key)) return false;
-    seenSkillPath.add(key);
-    return true;
-  });
+  const uniqueSkills = collectSkillEntries(ws, installed, nestedClaudeDirs);
 
   const globalOverrides = globalSettings.skillOverrides || {};
   const seen = new Map();
@@ -533,6 +657,8 @@ function scan(ws) {
       description: s.description || "",
       // 嵌套 .claude 里的技能，让用户看得出它在哪个子项目里。
       rel: describeRel(ws, s.path),
+      // 绝对路径：正文预览按它定位文件（readDoc 会拿它跟白名单比对）。
+      path: s.path,
       globalState,
       projectState,
       localState: getSkillState(local, s.name),
@@ -549,26 +675,7 @@ function scan(ws) {
   /* ---------------- commands ---------------- */
   // 命令与技能共用 skillOverrides（官方已把旧 .claude/commands 并入 skills），
   // 所以状态读写完全复用同一套函数；差别只在「名字怎么来」和展示。
-  const commandFiles = [];
-  commandFiles.push(...listCommandFiles(path.join(CLAUDE_DIR, "commands"), "personal"));
-  commandFiles.push(...listCommandFiles(path.join(ws, ".claude", "commands"), "project"));
-  for (const dir of nestedClaudeDirs) {
-    commandFiles.push(...listCommandFiles(path.join(dir, "commands"), "project"));
-  }
-  for (const [id, info] of Object.entries(installed)) {
-    if (!info.installPath) continue;
-    const at = id.lastIndexOf("@");
-    const pluginName = at > 0 ? id.slice(0, at) : id;
-    commandFiles.push(...listCommandFiles(path.join(info.installPath, "commands"), "plugin", pluginName));
-  }
-
-  const seenCommandPath = new Set();
-  const uniqueCommands = commandFiles.filter((c) => {
-    const key = path.resolve(c.path).toLowerCase();
-    if (seenCommandPath.has(key)) return false;
-    seenCommandPath.add(key);
-    return true;
-  });
+  const uniqueCommands = collectCommandEntries(ws, installed, nestedClaudeDirs);
 
   const commandRows = uniqueCommands.map((c) => {
     const globalState = Object.prototype.hasOwnProperty.call(globalOverrides, c.name)
@@ -581,6 +688,7 @@ function scan(ws) {
       name: c.name,
       // 文件名就是命令名，另给相对路径方便定位。
       rel: describeRel(ws, c.path),
+      path: c.path,
       source: c.source,
       plugin: c.plugin,
       description: c.description || "",
@@ -1087,6 +1195,20 @@ function collectMemory(ws) {
 
 const MEMORY_READ_LIMIT = 512 * 1024;
 
+/** 按字符累加字节截断：直接切 Buffer 会把多字节字符拦腰截断，末尾变成乱码替换符。 */
+function truncateUtf8(raw, limit) {
+  if (Buffer.byteLength(raw, "utf8") <= limit) return { content: raw, truncated: false };
+  let used = 0;
+  let cut = 0;
+  for (const ch of raw) {
+    const size = Buffer.byteLength(ch, "utf8");
+    if (used + size > limit) break;
+    used += size;
+    cut += ch.length;
+  }
+  return { content: raw.slice(0, cut), truncated: true };
+}
+
 function readMemory(ws, target) {
   const list = collectMemory(ws);
   const file = list.files.find((f) => f.path === path.resolve(String(target || "")));
@@ -1094,22 +1216,7 @@ function readMemory(ws, target) {
   const raw = fs.readFileSync(file.path, "utf8");
   // 字节数与列表里的 size 用同一口径（stat 的 size 就是 UTF-8 字节数）；
   // 用 raw.length 会按 UTF-16 计数，中文文件在列表和正文里显示成两个数字。
-  const bytes = Buffer.byteLength(raw, "utf8");
-  const truncated = bytes > MEMORY_READ_LIMIT;
-  let content = raw;
-  if (truncated) {
-    // 按字符累加字节截断：直接切 Buffer 会把多字节字符拦腰截断，
-    // 末尾变成一个乱码替换符。
-    let used = 0;
-    let cut = 0;
-    for (const ch of raw) {
-      const size = Buffer.byteLength(ch, "utf8");
-      if (used + size > MEMORY_READ_LIMIT) break;
-      used += size;
-      cut += ch.length;
-    }
-    content = raw.slice(0, cut);
-  }
+  const { content, truncated } = truncateUtf8(raw, MEMORY_READ_LIMIT);
   return {
     ok: true,
     file: {
@@ -1120,6 +1227,36 @@ function readMemory(ws, target) {
       title: file.title,
       agent: file.agent,
       size: file.size,
+      truncated,
+      content,
+    },
+  };
+}
+
+/* ---------------- 技能 / 命令正文（只读） ---------------- */
+
+/**
+ * 只读预览某个技能或命令的 Markdown 正文。
+ *
+ * 和 memoryRead 一样走白名单：重新扫一遍当前工作区，只认这次列出来的文件路径。
+ * 不能让界面传任意路径来读——那等于给插件开了一个读全盘的接口。
+ */
+function readDoc(ws, target) {
+  const wanted = path.resolve(String(target || ""));
+  const hit = scanDocSources(ws).find((f) => path.resolve(f.path) === wanted);
+  if (!hit) throw new Error("技能或命令不存在，或不在可读范围内");
+  const raw = fs.readFileSync(hit.path, "utf8");
+  const { content, truncated } = truncateUtf8(raw, MEMORY_READ_LIMIT);
+  return {
+    ok: true,
+    doc: {
+      kind: hit.kind,
+      name: hit.name,
+      source: hit.source,
+      plugin: hit.plugin || "",
+      rel: describeRel(ws, hit.path),
+      path: hit.path,
+      size: Buffer.byteLength(raw, "utf8"),
       truncated,
       content,
     },
@@ -1312,6 +1449,7 @@ function main() {
   else if (action === "set") result = set(ws, kind, id, state);
   else if (action === "memory") result = collectMemory(ws);
   else if (action === "memoryRead") result = readMemory(ws, argv[2]);
+  else if (action === "doc") result = readDoc(ws, argv[2]);
   if (!result) throw new Error("未知动作：" + action);
   emit(result, out);
 }

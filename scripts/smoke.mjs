@@ -42,6 +42,21 @@ fs.mkdirSync(path.join(pluginDir, "skills", "alpha-skill"), { recursive: true })
 fs.mkdirSync(path.join(pluginDir, "commands"), { recursive: true });
 fs.mkdirSync(path.join(claude, "plugins"), { recursive: true });
 
+// 市场仓库的本地 git 元数据（只需要这几个文件，不需要真的 git init）。
+// α 插件挂在 market 市场下；本地与 FETCH_HEAD 同位 → 应报「已同步」。
+const marketGit = path.join(claude, "plugins", "marketplaces", "market", ".git");
+fs.mkdirSync(path.join(marketGit, "refs", "heads"), { recursive: true });
+fs.writeFileSync(path.join(marketGit, "HEAD"), "ref: refs/heads/main\n");
+fs.writeFileSync(path.join(marketGit, "refs", "heads", "main"), "abcdef0123456789abcdef0123456789abcdef01\n");
+fs.writeFileSync(path.join(marketGit, "FETCH_HEAD"),
+  "abcdef0123456789abcdef0123456789abcdef01\t\t" + "https://example.com/market\t\tmain\n");
+// 另一个市场从未 fetch：没有 FETCH_HEAD，界面应说「未拉取过远端」而不是编个同步态。
+const staleGit = path.join(claude, "plugins", "marketplaces", "stalemkt", ".git");
+fs.mkdirSync(path.join(staleGit, "refs", "heads"), { recursive: true });
+fs.writeFileSync(path.join(staleGit, "HEAD"), "ref: refs/heads/main\n");
+fs.writeFileSync(path.join(staleGit, "packed-refs"),
+  "# pack-refs with: peeled fully-peeled sorted\nfedcba9876543210fedcba9876543210fedcba98 refs/heads/main\n");
+
 // 命令（旧式 .claude/commands/*.md）：名字由路径推出，子目录用 : 连接。
 fs.mkdirSync(path.join(ws, ".claude", "commands", "frontend"), { recursive: true });
 fs.mkdirSync(path.join(claude, "commands"), { recursive: true });
@@ -100,7 +115,25 @@ fs.writeFileSync(
 );
 fs.writeFileSync(
   path.join(claude, "plugins", "installed_plugins.json"),
-  JSON.stringify({ plugins: { "alpha@market": [{ scope: "user", installPath: pluginDir }] } }, null, 2),
+  JSON.stringify({
+    plugins: {
+      "alpha@market": [{
+        scope: "user",
+        installPath: pluginDir,
+        version: "1.4.2",
+        installedAt: "2026-03-04T05:06:07.000Z",
+        lastUpdated: "2026-04-05T06:07:08.000Z",
+        gitCommitSha: "abcdef0123456789",
+      }],
+      // 挂在「从未 fetch 过、ref 压在 packed-refs 里」的市场下：
+      // 验证 readGitHead 的 packed-refs 分支，以及「未拉取过远端」的判定。
+      "gamma@stalemkt": [{
+        scope: "user",
+        installPath: pluginDir,
+        version: "0.3.0",
+      }],
+    },
+  }, null, 2),
 );
 fs.writeFileSync(
   path.join(ws, ".mcp.json"),
@@ -156,6 +189,27 @@ assert.equal(plugins["alpha@market"].projectState, "inherit");
 assert.equal(plugins["beta@market"].globalState, "off");
 assert.equal(plugins["beta@market"].installed, false);
 
+// 版本元数据直接来自 installed_plugins.json，不需要联网。
+assert.equal(plugins["alpha@market"].version, "1.4.2");
+assert.equal(plugins["alpha@market"].installedAt, "2026-03-04T05:06:07.000Z");
+assert.equal(plugins["alpha@market"].lastUpdated, "2026-04-05T06:07:08.000Z");
+// 未安装的插件没有任何版本信息，不能编一个出来。
+assert.equal(plugins["beta@market"].version, "");
+// 缺时间字段的插件：数据层要如实给空串，界面据此显示「未记录」。
+// 不能在这里补一个 0——那会被格式化成 1970-01-01。
+assert.equal(plugins["gamma@stalemkt"].installedAt, "");
+assert.equal(plugins["gamma@stalemkt"].lastUpdated, "");
+// 夹具里造了一个 market 仓库：α 的本地与远端同位（仅取文件不跑 git）。
+assert.equal(plugins["alpha@market"].market.fetched, true);
+assert.equal(plugins["alpha@market"].market.synced, true);
+assert.equal(plugins["alpha@market"].market.local, "abcdef012345");
+// 从未 fetch 过、且 ref 压在 packed-refs 里：本地 commit 必须照样读出来，
+// 但「是否同步」不能瞎猜——没有远端就是不知道。
+assert.equal(plugins["gamma@stalemkt"].market.fetched, false);
+assert.equal(plugins["gamma@stalemkt"].market.local, "fedcba987654");
+assert.equal(plugins["gamma@stalemkt"].market.synced, false);
+assert.equal(plugins["gamma@stalemkt"].market.remote, "");
+assert.equal(plugins["beta@market"].market, null, "没有市场仓库时应为 null 而不是伪造同步状态");
 const mcp = byId(first.mcp);
 assert.equal(mcp.tavily.scope, "user");
 assert.equal(mcp.tavily.globalState, "on");
@@ -245,6 +299,40 @@ assert.equal(cmdByName("release").effectiveState, "on");
 run(["set", ws, "command", "release", "off"]);
 assert.equal(run(["scan", ws]).commands.find((c) => c.name === "release").localState, "off");
 run(["set", ws, "command", "release", "inherit"]);
+
+/* ------------------------------------------------------------ 技能/命令正文（只读） */
+
+{
+  // 白名单内：技能与命令的 Markdown 都能读到，正文里带的 frontmatter 原样返回。
+  const skillDoc = run(["doc", ws, path.join(ws, ".claude", "skills", "project-skill", "SKILL.md")]);
+  assert.equal(skillDoc.doc.kind, "skill");
+  assert.equal(skillDoc.doc.name, "project-skill");
+  assert.match(skillDoc.doc.content, /---/);
+  const cmdDoc = run(["doc", ws, path.join(ws, ".claude", "commands", "frontend", "component.md")]);
+  assert.equal(cmdDoc.doc.kind, "command");
+  assert.equal(cmdDoc.doc.name, "frontend:component");
+  assert.equal(cmdDoc.doc.rel, ".claude/commands/frontend/component.md");
+  // 嵌套子项目里的技能同样可读——它本来就在列表里。
+  const nestedDoc = run(["doc", ws, path.join(ws, "apps", "a", ".claude", "commands", "deploy.md")]);
+  assert.equal(nestedDoc.doc.rel, "apps/a/.claude/commands/deploy.md");
+
+  // 白名单外一律拒绝：不能拿它当「读任意文件」的接口。
+  // 用真配置文件和首页做样本，两者都真实存在、但都不在技能/命令列表里。
+  for (const outside of [
+    path.join(claude, "settings.json"),
+    path.join(home, ".claude.json"),
+    path.join(ws, ".claude", "settings.local.json"),
+  ]) {
+    const out = runSoft(["doc", ws, outside]);
+    assert.equal(out.ok, false, "越权读取必须拒绝：" + outside);
+    assert.match(out.error, /不在可读范围内/);
+  }
+  // 目录、不存在的路径、空路径同样拒绝（不能抛栈到界面）。
+  for (const bad of [path.join(ws, ".claude", "skills"), path.join(ws, "nope.md"), ""]) {
+    const out = runSoft(["doc", ws, bad]);
+    assert.equal(out.ok, false);
+  }
+}
 
 /* ------------------------------------------------------------ set */
 
@@ -1265,6 +1353,45 @@ fs.writeFileSync(localPath, JSON.stringify({
     // 切回插件类别，后面几条断言仍按原来的类别走。
     byClassAll(centerTree, "wc-nav-item").find((n) => textOf(n).startsWith("插件")).props.onClick();
     centerTree = R.renderKeep(Center, {});
+    // 插件行要带版本；展开后给出安装/更新时间、市场状态和只读的更新命令。
+    {
+      const alphaRow = byClassAll(centerTree, "wc-row").find((r) => textOf(r).includes("alpha"));
+      assert.ok(alphaRow, "插件列表缺少 alpha");
+      assert.match(textOf(alphaRow), /v1\.4\.2/, "插件行应显示版本");
+      byClassAll(alphaRow, "wc-main")[0].props.onClick();
+      centerTree = R.renderKeep(Center, {});
+      const facts = byClassAll(centerTree, "wc-facts")[0];
+      assert.ok(facts, "插件行展开后应显示版本信息");
+      const factText = textOf(facts);
+      for (const word of ["版本", "安装时间", "最后更新", "市场缓存"]) {
+        assert.ok(factText.includes(word), "版本信息缺少「" + word + "」");
+      }
+      assert.equal(/undefined|NaN/.test(factText), false, "版本信息里出现了 undefined/NaN：" + factText);
+      // 更新命令只显示不执行——本插件不改全局安装。
+      assert.match(factText, /claude plugin update alpha@market/, "应给出只读的更新命令");
+      // 「市场状态」只反映本地缓存，不能让人误以为有新版本。
+      assert.match(factText, /本面板不查|不适用/, "市场状态的说法不能让人误以为有新版本");
+      // 措辞里可以出现「是否有新版本要联网比对…」这种澄清，但不能出现「有新版本」这类断言。
+      assert.equal(/落后 \d+ 个提交|可以更新到|有新版本可用/.test(factText), false,
+        "没有联网比对就不能断言有新版本：" + factText);
+      byClassAll(alphaRow, "wc-main")[0].props.onClick();
+      centerTree = R.renderKeep(Center, {});
+    }
+    // 缺时间戳的插件：必须显示「未记录」，不能是 1970。
+    // formatTime 内部是 Number(ms) || 0，NaN 会被折成 0 —— 这条专门挡它。
+    {
+      const gammaRow = byClassAll(centerTree, "wc-row").find((r) => textOf(r).includes("gamma"));
+      assert.ok(gammaRow, "插件列表缺少 gamma");
+      byClassAll(gammaRow, "wc-main")[0].props.onClick();
+      centerTree = R.renderKeep(Center, {});
+      const facts = byClassAll(centerTree, "wc-facts")[0];
+      assert.ok(facts, "gamma 行展开后应显示版本信息");
+      const factText = textOf(facts);
+      assert.equal(/1970/.test(factText), false, "缺时间戳不能显示成 1970：" + factText);
+      assert.match(factText, /未记录/, "缺时间戳应如实写「未记录」");
+      byClassAll(gammaRow, "wc-main")[0].props.onClick();
+      centerTree = R.renderKeep(Center, {});
+    }
   }
   // 默认收起：列表优先，首屏只有一条带概览 chips 的标题行，
   // 统计卡片与搜索框都不渲染，想筛选再点开。
@@ -1418,10 +1545,60 @@ fs.writeFileSync(localPath, JSON.stringify({
   // 点行展开生效链路：全局 → 团队配置 → 本地 → 最终
   const mains = byClassAll(centerTree, "wc-main");
   assert.ok(mains.length > 0, "中央页签没有渲染出资源行");
-  mains[0].props.onClick();
+  // 挑一个工作区内的技能行：排序后第一行可能是插件来源的（没有 rel，没法预览），
+  // 拿它测预览等于测「不在工作区内」那条分支。
+  const localSkillMain = byClassAll(centerTree, "wc-row")
+    .find((r) => textOf(r).includes("project-skill"));
+  assert.ok(localSkillMain, "技能列表缺少 project-skill");
+  byClassAll(localSkillMain, "wc-main")[0].props.onClick();
   centerTree = R.renderKeep(Center, {});
   assert.ok(byClassAll(centerTree, "wc-flow").length > 0, "点击行没有展开生效链路");
   assert.match(textOf(centerTree), /团队配置/, "生效链路里没有团队配置这一层");
+  // 技能/命令展开后应带只读正文预览：只给路径等于让用户自己去编辑器找。
+  {
+    let docBox = null;
+    let docText = "";
+    for (let i = 0; i < 40; i++) {
+      docBox = byClassAll(centerTree, "wc-doc")[0];
+      docText = docBox ? textOf(docBox) : "";
+      if (docText.includes("SKILL.md") || /读取中|读不到/.test(docText)) break;
+      await new Promise((r) => setTimeout(r, 50));
+      centerTree = R.renderKeep(Center, {});
+    }
+    assert.ok(docBox, "技能行展开后没有正文预览");
+    assert.match(docText, /SKILL\.md/, "预览要给出文件路径");
+    assert.equal(/读不到/.test(docText), false, "白名单内的技能不该读不到：" + docText.slice(0, 120));
+  }
+
+  // 个人技能不在工作区内（rel 为空），但它在白名单内、后端读得到。
+  // 旧实现拿 rel 当「能不能预览」的判据，这 70 个条目全被挡在外面。
+  {
+    // 先把上一条展开的技能收起来：wc-doc 按位置取第一个，前一行还开着就会取错。
+    byClassAll(localSkillMain, "wc-main")[0].props.onClick();
+    centerTree = R.renderKeep(Center, {});
+    const personalRow = byClassAll(byClassAll(centerTree, "wc-detail")[0], "wc-row")
+      .find((r) => textOf(r).includes("personal-skill"));
+    assert.ok(personalRow, "技能列表缺少 personal-skill");
+    byClassAll(personalRow, "wc-main")[0].props.onClick();
+    centerTree = R.renderKeep(Center, {});
+    let personalDoc = null;
+    let personalText = "";
+    for (let i = 0; i < 40; i++) {
+      personalDoc = byClassAll(centerTree, "wc-doc")[0];
+      personalText = personalDoc ? textOf(personalDoc) : "";
+      if (personalText.includes("SKILL.md") || /读取中|读不到/.test(personalText)) break;
+      await new Promise((r) => setTimeout(r, 50));
+      centerTree = R.renderKeep(Center, {});
+    }
+    assert.ok(personalDoc, "个人技能展开后没有正文预览");
+    assert.equal(/不在工作区内/.test(personalText), false,
+      "个人技能虽然 rel 为空，但后端能读，不该拒绝预览：" + personalText.slice(0, 120));
+    assert.equal(/读不到/.test(personalText), false, "个人技能不该读不到：" + personalText.slice(0, 120));
+    assert.match(personalText.replace(/\\/g, "/"), /personal-skill\/SKILL\.md/,
+      "预览要给出个人技能的绝对路径");
+    byClassAll(personalRow, "wc-main")[0].props.onClick();
+    centerTree = R.renderKeep(Center, {});
+  }
 
   // 诊断块只在有诊断项时渲染：占一行空回执只会挤列表。
   // 主 fixture 里 apps/a、apps/b 各有一个 deploy（同名命令 + 技能），必然有一条 info，
