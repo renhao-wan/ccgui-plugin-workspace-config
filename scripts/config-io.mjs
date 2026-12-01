@@ -974,6 +974,47 @@ const AGENT_MEMORY_DIRS = [
 ];
 const AGENT_MEMORY_MAX_AGENTS = 40;
 
+/**
+ * `~/.claude/memory/**\/*.md` —— 社区约定的「全局记忆」目录。
+ *
+ * 它**不是**官方加载路径：Claude Code 只自动加载 `~/.claude/projects/<slug>/memory/`
+ * （见 anthropics/claude-code#62026，用户报告这个目录「看着像官方的却没人读」）。
+ * 社区普遍在这里放跨项目的偏好与约定，靠 `~/.claude/CLAUDE.md` 里写一条
+ * 「session 开始读 memory/」来手动喂给模型。
+ *
+ * 形态和自动记忆一样（`MEMORY.md` 索引 + 主题文件），所以照常列出、可预览；
+ * 来源单独标成 `legacy`，界面上必须说清它不是自动生效的那套。
+ * 子目录（`personal/`、`domain/x/`、`tools/` 等）是各工具自己的分法，一并列出。
+ */
+const LEGACY_MEMORY_MAX_FILES = 300;
+
+function listLegacyMemory(push) {
+  const root = path.join(CLAUDE_DIR, "memory");
+  let count = 0;
+  const walk = (dir, depth) => {
+    if (depth > 6 || count >= LEGACY_MEMORY_MAX_FILES) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (count >= LEGACY_MEMORY_MAX_FILES) return;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.isSymbolicLink()) continue;
+        walk(full, depth + 1);
+      } else if (entry.isFile() && entry.name.endsWith(".md")) {
+        // 展示路径相对 CLAUDE_DIR（`memory/...`），用户一眼看出它不在当前工作区。
+        push("legacy", CLAUDE_DIR, full);
+        count += 1;
+      }
+    }
+  };
+  walk(root, 0);
+}
+
 /** 枚举 subagent 记忆目录；每个 agent 一个子目录，只取名字用于展示。 */
 function listAgentMemory(ws) {
   const out = [];
@@ -1114,6 +1155,9 @@ function collectMemory(ws) {
 
   push("user", CLAUDE_DIR, path.join(CLAUDE_DIR, "CLAUDE.md"));
 
+  // 社区约定的全局记忆目录：不是官方加载路径，但确实存在、社区在写。
+  listLegacyMemory(push);
+
   // 主会话 auto memory。落点由 resolveAutoMemory 裁决，可能已被
   // autoMemoryDirectory / CLAUDE_CODE_PROJECT_DIR_NAME 改到别处。
   const auto = resolveAutoMemory(ws);
@@ -1152,8 +1196,9 @@ function collectMemory(ws) {
     "agent-project": 1,
     "agent-local": 2,
     "agent-user": 3,
-    project: 4,
-    user: 5,
+    legacy: 4,
+    project: 5,
+    user: 6,
   };
   files.sort((a, b) => {
     if (order[a.source] !== order[b.source]) return order[a.source] - order[b.source];
@@ -1168,6 +1213,12 @@ function collectMemory(ws) {
       if (a.name === "MEMORY.md") return -1;
       if (b.name === "MEMORY.md") return 1;
       return b.mtime - a.mtime;
+    }
+    // 社区全局记忆：索引排最前，其余按相对路径（子目录自然聚在一起）。
+    if (a.source === "legacy") {
+      if (a.name === "MEMORY.md") return -1;
+      if (b.name === "MEMORY.md") return 1;
+      return a.rel.localeCompare(b.rel);
     }
     return a.rel.localeCompare(b.rel);
   });

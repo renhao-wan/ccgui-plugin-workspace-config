@@ -303,7 +303,7 @@ node config-io.mjs probe <workspace> <serverName>
 
 中央页签左侧导航第 4 项，与三个开关类别用分隔线隔开——它是「看」而不是「改」。
 
-记忆不止一种落点。**Claude Code 会自己写入的目录共有六类**，面板全部覆盖：
+记忆不止一种落点。**Claude Code 会自己写入的目录共有六类**，另加一类社区约定，面板全部覆盖：
 
 | source | 位置 | 写入者 |
 |---|---|---|
@@ -311,8 +311,17 @@ node config-io.mjs probe <workspace> <serverName>
 | `agent-project` | `<ws>/.claude/agent-memory/<agent>/*.md` | subagent（frontmatter `memory: project`） |
 | `agent-local` | `<ws>/.claude/agent-memory-local/<agent>/*.md` | subagent（`memory: local`） |
 | `agent-user` | `~/.claude/agent-memory/<agent>/*.md` | subagent（`memory: user`） |
+| `legacy` | `<config dir>/memory/**/*.md` | 用户 / 第三方工具（见下） |
 | `project` | `<ws>/CLAUDE.md`、`<ws>/.claude/CLAUDE.md`、上级目录链、`<ws>/.claude/rules/*.md` | 用户 |
 | `user` | `<config dir>/CLAUDE.md` | 用户 |
+
+#### `legacy`：`~/.claude/memory/` 是社区约定，不是官方加载路径
+
+它**有 `MEMORY.md` 索引、有主题文件，长得和 auto memory 一样**，但 Claude Code 会话开始时不会加载它——官方 issue [#62026](https://github.com/anthropics/claude-code/issues/62026) 里用户报告的原话是「silently ignored at session start」。社区在用的变通办法是在 `~/.claude/CLAUDE.md` 里写一条「session 开始读 memory/」，或手动 `@` 引入。
+
+面板把它列出来，但**来源标成「全局记忆（非官方）」并用虚线边框**，悬停提示写明不自加载——否则用户会以为这些偏好已经生效。子目录按各工具自己的分法递归扫（实测有 `personal/`，社区文章里还有 `domain/{topic}/`、`tools/{tool}/`），深度上限 6 层、文件上限 300，不跟符号链接。
+
+同一位置的另一个产物是 memory-gardener 插件的 `memory/personal/`（它的 `promote` 命令把提炼结果写在那），也一并列出，不单独识别。
 
 #### 落点解析（auto memory）
 
@@ -412,4 +421,4 @@ node config-io.mjs doc <workspace> <absolutePath>
 ## 8. 测试
 
 - 22 条纯逻辑单测：三态读写、技能四态往返与 `unknown` 只读、命令名由路径推导（子目录拼冒号、反斜杠归一、扩展名大小写）、命令与技能共用 `skillOverrides`、`rowKey` 在同名项跨子项目时必须不同、`parseOutput` 容忍 BOM/告警行/末尾杂项、`.mcp.json` 审批（拒绝优先、名单互斥、总开关语义）、`mcpBlockReason` 五道闸的优先级与信任只挡批准侧、空键清理、保留非托管键、生效态
-- 529 项冒烟检查：临时 HOME + 真实落盘脚本，覆盖 scan / set / 再 scan / 还原，并断言全局文件未被修改；**命令与嵌套扫描**一组覆盖根目录命令、子目录命令拼冒号、嵌套 `.claude` 里的技能与命令、同名命令在两子项目各列一行且 `rel` 不同、`rowKey` 不撞、`node_modules` 下的 `.claude` 被跳过、个人技能的 `rel` 必须为空（跨盘符时 `path.relative` 会返回绝对路径）、命令写入后 `localState` 变 `off`、同名命令+技能给一条 info、插件命令被本地覆盖给一条 warn；**版本与市场状态**一组覆盖版本/安装/更新时间原样读出、未安装插件不编造版本、`.git/refs` 与 `packed-refs` 两种 ref 存放方式、从未 fetch 过时 `fetched=false` 且 `synced` 不得为真；**技能/命令正文预览**一组覆盖技能与命令均能读到、嵌套子项目路径、三种真实存在的非白名单文件拒读、目录/不存在/空路径拒读、**个人技能（rel 为空但有 path）在界面上也能展开预览**；技能四态与 `.mcp.json` 审批包含「待审批的 server 不显示成生效」「name-only 不被改写」「总开关开着时 pending 如实回报」等回归断言；另含坏 JSON 文件拒绝写入、审批名单残留可清理、`CLAUDE_CONFIG_DIR` 生效、frontmatter `name` 覆盖目录名四组用例；**记忆落点**一组覆盖默认 slug、`autoMemoryDirectory`（绝对路径 / `~/` 展开 / 相对路径标无效）、覆盖后默认目录不再被读取、`CLAUDE_CODE_PROJECT_DIR_NAME` 固定名、项目层设置未信任时回落默认目录并标 `ignoredBy=untrusted`、信任后同一设置生效、`blockReadsOutsideWorkingDirectories` 开启时回落、`autoMemoryEnabled=false` 与环境变量的关闭提示；**subagent 记忆**一组覆盖三个 scope 的目录枚举、agent 名与文件数摘要、排序位置、白名单可读与跨目录拒读；**信任层与 `/mcp` 开关**一组覆盖「未信任 + 已批准 → untrusted / off / 有 warn 诊断」「已信任 → 连上」「`/mcp` 关闭 → runtime-disabled」「拒绝不受信任影响」「全局禁用压过一切」「汇总 info 只出一条」；**MCP 连接自检**一组用假 CLI（`fake-bin/claude` + `claude.cmd`）覆盖五种 Status 输出与无法识别的状态，并用 9 个危险 server 名验证命令注入防护、6 个合法名确认不误伤；**工作区跟随**一组让 `ctx.workspace.getMetadata()` 换一个目录，断言中央视图在一个轮询周期内跟上（把轮询关掉这条会失败，避免假绿）；记忆动作包含 slug 派生、三类来源、索引排序、白名单外拒读、空工作区兜底。另用 fake-react 真实渲染右侧面板、中央页签与设置页，包含团队层 fixture、五档按钮与**自绘**下拉（断言不是原生 select、菜单 CSS 必须是绝对定位浮层而不是行内展开、展开五档、当前项高亮、再点收起，「仅名称/仅手动」必须带解释性 title）、**Toast 实色底**（读注入的 CSS 字符串，禁止半透明底）、审批控件写盘、**未信任时灰点 + 徽标 + title 三处都要说出来**、诊断识别与清理、生效链路展开、**插件行带版本、展开后给出安装/更新时间/市场状态与只读更新命令且不得出现 undefined/NaN**、**缺时间戳时显示「未记录」而非 1970**、**技能行展开后渲染正文预览**、自检按钮文案与「无 CLI 时如实降级、有结果后改口重测」、页签固定位置与切换归顶、**命令是独立类别**（左导航可切换、子目录命令按冒号显示、行上带文件相对路径、插件命令标「随插件」、同名命令在 UI 上也各渲染一行）、**统计区覆盖四类**（四张卡，且 CSS 不得写死三列）、左导航切换与覆盖数徽标、顶部区收起/展开、记忆列表与 Markdown 正文渲染、**记忆两栏独立滚动**（外层 `wc-scroll-fixed` + 两栏 `overflow-y: auto`，去掉外层换成普通滚动时断言会失败）、**三选一显示模式**（分栏 / 仅列表 / 仅正文，点当前模式回分栏，不存在收空）、**首次进入与读完后的界面结构一致**（还没读完时头部和模式控件已在）、**类别导航收起后仍能切类别**（拿掉窄栏里的类目项时断言会失败）、**类别导航收起状态持久化**。检查项数由 `assert` 计数包装统计，不再手写
+- 541 项冒烟检查：临时 HOME + 真实落盘脚本，覆盖 scan / set / 再 scan / 还原，并断言全局文件未被修改；**命令与嵌套扫描**一组覆盖根目录命令、子目录命令拼冒号、嵌套 `.claude` 里的技能与命令、同名命令在两子项目各列一行且 `rel` 不同、`rowKey` 不撞、`node_modules` 下的 `.claude` 被跳过、个人技能的 `rel` 必须为空（跨盘符时 `path.relative` 会返回绝对路径）、命令写入后 `localState` 变 `off`、同名命令+技能给一条 info、插件命令被本地覆盖给一条 warn；**版本与市场状态**一组覆盖版本/安装/更新时间原样读出、未安装插件不编造版本、`.git/refs` 与 `packed-refs` 两种 ref 存放方式、从未 fetch 过时 `fetched=false` 且 `synced` 不得为真；**技能/命令正文预览**一组覆盖技能与命令均能读到、嵌套子项目路径、三种真实存在的非白名单文件拒读、目录/不存在/空路径拒读、**个人技能（rel 为空但有 path）在界面上也能展开预览**；技能四态与 `.mcp.json` 审批包含「待审批的 server 不显示成生效」「name-only 不被改写」「总开关开着时 pending 如实回报」等回归断言；另含坏 JSON 文件拒绝写入、审批名单残留可清理、`CLAUDE_CONFIG_DIR` 生效、frontmatter `name` 覆盖目录名四组用例；**记忆落点**一组覆盖默认 slug、`autoMemoryDirectory`（绝对路径 / `~/` 展开 / 相对路径标无效）、覆盖后默认目录不再被读取、`CLAUDE_CODE_PROJECT_DIR_NAME` 固定名、项目层设置未信任时回落默认目录并标 `ignoredBy=untrusted`、信任后同一设置生效、`blockReadsOutsideWorkingDirectories` 开启时回落、`autoMemoryEnabled=false` 与环境变量的关闭提示；**subagent 记忆**一组覆盖三个 scope 的目录枚举、agent 名与文件数摘要、排序位置、白名单可读与跨目录拒读；**社区全局记忆**一组覆盖根目录索引、`personal/` 与 `domain/billing/` 多层子目录递归、非 `.md` 不进列表、展示路径形如 `memory/...`、索引排最前、白名单可读；**信任层与 `/mcp` 开关**一组覆盖「未信任 + 已批准 → untrusted / off / 有 warn 诊断」「已信任 → 连上」「`/mcp` 关闭 → runtime-disabled」「拒绝不受信任影响」「全局禁用压过一切」「汇总 info 只出一条」；**MCP 连接自检**一组用假 CLI（`fake-bin/claude` + `claude.cmd`）覆盖五种 Status 输出与无法识别的状态，并用 9 个危险 server 名验证命令注入防护、6 个合法名确认不误伤；**工作区跟随**一组让 `ctx.workspace.getMetadata()` 换一个目录，断言中央视图在一个轮询周期内跟上（把轮询关掉这条会失败，避免假绿）；记忆动作包含 slug 派生、三类来源、索引排序、白名单外拒读、空工作区兜底。另用 fake-react 真实渲染右侧面板、中央页签与设置页，包含团队层 fixture、五档按钮与**自绘**下拉（断言不是原生 select、菜单 CSS 必须是绝对定位浮层而不是行内展开、展开五档、当前项高亮、再点收起，「仅名称/仅手动」必须带解释性 title）、**Toast 实色底**（读注入的 CSS 字符串，禁止半透明底）、审批控件写盘、**未信任时灰点 + 徽标 + title 三处都要说出来**、诊断识别与清理、生效链路展开、**插件行带版本、展开后给出安装/更新时间/市场状态与只读更新命令且不得出现 undefined/NaN**、**缺时间戳时显示「未记录」而非 1970**、**技能行展开后渲染正文预览**、自检按钮文案与「无 CLI 时如实降级、有结果后改口重测」、页签固定位置与切换归顶、**命令是独立类别**（左导航可切换、子目录命令按冒号显示、行上带文件相对路径、插件命令标「随插件」、同名命令在 UI 上也各渲染一行）、**统计区覆盖四类**（四张卡，且 CSS 不得写死三列）、左导航切换与覆盖数徽标、顶部区收起/展开、记忆列表与 Markdown 正文渲染、**legacy 来源的标签标「（非官方）」且悬停说明不自加载、CSS 用虚线边框区分**、**记忆两栏独立滚动**（外层 `wc-scroll-fixed` + 两栏 `overflow-y: auto`，去掉外层换成普通滚动时断言会失败）、**三选一显示模式**（分栏 / 仅列表 / 仅正文，点当前模式回分栏，不存在收空）、**首次进入与读完后的界面结构一致**（还没读完时头部和模式控件已在）、**类别导航收起后仍能切类别**（拿掉窄栏里的类目项时断言会失败）、**类别导航收起状态持久化**。检查项数由 `assert` 计数包装统计，不再手写

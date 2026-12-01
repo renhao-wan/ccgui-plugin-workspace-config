@@ -127,6 +127,8 @@ const CSS = `
 .wc-mem-tag-agent-project { background: rgba(79,140,255,.10); opacity: 1; }
 .wc-mem-tag-agent-local { background: rgba(150,120,255,.14); opacity: 1; }
 .wc-mem-tag-agent-user { background: rgba(79,140,255,.10); opacity: 1; }
+/* 社区约定的全局记忆：用虚边框区分——它不是 Claude Code 自动加载的那套。 */
+.wc-mem-tag-legacy { background: rgba(230,150,40,.12); opacity: 1; border: 1px dashed rgba(230,150,40,.45); }
 /* 自动记忆落点被设置改写时露出来：默认推导下不占位，避免每屏都多一行噪音。 */
 .wc-mem-origin { flex: none; font-size: 10.5px; opacity: .55; padding: 0 6px; border-radius: 999px; border: 1px dashed rgba(127,127,127,.4); white-space: nowrap; }
 .wc-mem-origin-bad { color: #c92a2a; border-color: rgba(201,42,42,.5); }
@@ -1616,8 +1618,14 @@ export default function activate(ctx) {
     "agent-project": "子代理·项目",
     "agent-local": "子代理·本地",
     "agent-user": "子代理·全局",
+    // 社区约定的 ~/.claude/memory/：不是官方加载路径，标签上就要说清。
+    legacy: "全局记忆（非官方）",
     project: "项目",
     user: "个人全局",
+  };
+  const MEM_SOURCE_TIP = {
+    legacy: "~/.claude/memory/ 是社区约定，Claude Code 不会在会话开始时自动加载；"
+      + "需要自己在 CLAUDE.md 里写一条规则让它去读，或手动 @ 引入相应文件。",
   };
   // 来源顺序与 config-io 的排序一致；用于说明文案里列举「查了哪几处」。
   const MEM_AUTO_ORIGIN_LABEL = {
@@ -1696,7 +1704,10 @@ export default function activate(ctx) {
         f.agent
           ? h("span", { className: "wc-mem-agent", title: "子代理：" + f.agent }, f.agent)
           : null,
-        h("span", { className: "wc-mem-tag wc-mem-tag-" + f.source }, MEM_SOURCE_LABEL[f.source] || f.source)
+        h("span", {
+          className: "wc-mem-tag wc-mem-tag-" + f.source,
+          title: MEM_SOURCE_TIP[f.source] || undefined,
+        }, MEM_SOURCE_LABEL[f.source] || f.source)
       ),
       h("span", { className: "wc-mem-meta" },
         f.rel + " · " + formatSize(f.size) + " · " + formatDate(f.mtime))
@@ -1710,7 +1721,10 @@ export default function activate(ctx) {
       : h("div", { className: "wc-mem-body" },
           h("div", { className: "wc-mem-body-head" },
             h("span", { className: "wc-mem-body-title" }, current.title || current.name),
-            h("span", { className: "wc-mem-tag wc-mem-tag-" + current.source },
+            h("span", {
+              className: "wc-mem-tag wc-mem-tag-" + current.source,
+              title: MEM_SOURCE_TIP[current.source] || undefined,
+            },
               MEM_SOURCE_LABEL[current.source] || current.source),
             current.agent
               ? h("span", { className: "wc-mem-agent" }, current.agent)

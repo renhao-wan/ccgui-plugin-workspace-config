@@ -31,7 +31,7 @@ CC GUI 和 CC Switch 管理的是**全局**配置——写 `~/.claude/settings.j
 1. 安装后在右侧面板打开「工作区配置」，它会跟随**当前会话所在的项目目录**。同一工作区下的多个会话标签共享同一个目录，在这些标签之间切换不会变；切到另一个项目的会话时自动跟上（中央页签最多延迟一个轮询周期，约 2.5 秒）
 2. 每项三态：跟随全局 / 启用 / 禁用；技能与命令是五档（跟随 / 启用 / 仅名称 / 仅手动 / 禁用），面板不认识的取值只显示、不写入
 3. 中央页签可打开更大的同款视图：左侧导航选类别（插件 / MCP / 技能 / 命令 / 记忆）、右侧看当前类别的完整列表，搜索与「只看本地覆盖」只作用于当前类别
-4. 左侧导航最后一项「记忆」可以只读浏览当前工作区的记忆文件：自动记忆（`~/.claude/projects/<slug>/memory/`）、项目 `CLAUDE.md`、个人全局 `CLAUDE.md`。正文按 Markdown 渲染，路径可直接复制去编辑器里改
+4. 左侧导航最后一项「记忆」可以只读浏览这些记忆文件：自动记忆（`~/.claude/projects/<slug>/memory/`）、subagent 记忆（三个 scope）、`~/.claude/memory/`、项目 `CLAUDE.md` 与 `.claude/rules/*.md`、个人全局 `CLAUDE.md`。正文按 Markdown 渲染，路径可直接复制去编辑器里改
 5. 插件改动点 `/reload-plugins` 生效；MCP / 技能 / 命令下次会话生效
 6. 中央视图里点任意一行，展开「全局 → 团队配置 → 本地 →（审批）→ 最终」的生效链路
 7. 中央视图顶部的诊断区会列出残留覆盖、全局启用但未安装、团队层锁死、未批准的 `.mcp.json` server 等问题；残留项可一键清理
@@ -46,6 +46,14 @@ CC GUI 和 CC Switch 管理的是**全局**配置——写 `~/.claude/settings.j
 能给出的是本地事实：插件版本、安装/更新时间来自 `installed_plugins.json`（不联网）；「市场缓存是否拉取过远端」来自 `~/.claude/plugins/marketplaces/<name>/.git/` 下的元数据文件（不起 git 子进程）。
 
 也不显示「落后几个提交」：单次 `git` 约 140ms，8 个市场会让扫描从 0.2s 涨到 2~3s，而这条信息只是展示用。想看准确的新旧情况，先跑 `claude plugin marketplace update`。
+
+## 关于 `~/.claude/memory/`
+
+面板会列出这个目录（含子目录），但标成「全局记忆（非官方）」。
+
+它不是 Claude Code 的官方加载路径——官方只自动加载 `~/.claude/projects/<slug>/memory/`。这个目录有 `MEMORY.md` 索引、形态和自动记忆一样，但会话开始时**不会被读取**（[issue #62026](https://github.com/anthropics/claude-code/issues/62026)）。社区在这里放跨项目的偏好，靠 `~/.claude/CLAUDE.md` 里写一条「session 开始读 memory/」来手动喂。
+
+面板能看见、能预览，但不该假装它已经生效——所以标签上写清楚了。
 
 ## 技能的四态
 

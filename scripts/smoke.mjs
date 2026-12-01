@@ -977,6 +977,38 @@ assert.equal(bareMem.autoMemory.valid, true);
   assert.equal(reviewerRead.file.agent, "reviewer", "读取结果同样带 agent 名");
 }
 
+// 社区约定的 ~/.claude/memory/**/*.md：不是官方加载路径，但社区在写，面板要列出来。
+// 见 anthropics/claude-code#62026：目录存在、有 MEMORY.md，但会话开始时不会被加载。
+{
+  const legacyRoot = path.join(claude, "memory");
+  const legacyPersonal = path.join(legacyRoot, "personal");
+  const legacyDomain = path.join(legacyRoot, "domain", "billing");
+  for (const dir of [legacyPersonal, legacyDomain]) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(legacyRoot, "MEMORY.md"), "# Memory Index\n");
+  fs.writeFileSync(path.join(legacyPersonal, "feedback-style.md"), "---\nname: style\n---\n正文\n");
+  // 子目录要递归扫到：社区在这里按 personal / domain / tools 等自行分包。
+  fs.writeFileSync(path.join(legacyDomain, "rules.md"), "---\nname: billing\n---\n正文\n");
+  // 非 .md 文件不进列表。
+  fs.writeFileSync(path.join(legacyPersonal, "notes.txt"), "not markdown");
+
+  const legacy = run(["memory", ws]).files.filter((f) => f.source === "legacy");
+  const legacyRel = legacy.map((f) => f.rel);
+  assert.ok(legacyRel.includes("memory/MEMORY.md"), "根目录的索引应被列出，实际：" + JSON.stringify(legacyRel));
+  assert.ok(legacyRel.includes("memory/personal/feedback-style.md"), "子目录应被递归扫到");
+  assert.ok(legacyRel.includes("memory/domain/billing/rules.md"), "多层子目录同样要扫到");
+  assert.equal(legacyRel.some((r) => r.endsWith(".txt")), false, "非 .md 文件不该进列表");
+  // 展示路径相对 CLAUDE_DIR：用户要能一眼看出它在全局目录里，不在当前工作区。
+  assert.equal(legacy.every((f) => f.rel.startsWith("memory/")), true, "展示路径应形如 memory/...");
+  // 索引排在这一组的最前面。
+  assert.equal(legacy[0].name, "MEMORY.md", "legacy 组里 MEMORY.md 应排最前");
+
+  // 白名单同样覆盖它：能预览正文。
+  const stylePath = legacy.find((f) => f.name === "feedback-style.md").path;
+  const styleRead = run(["memoryRead", ws, stylePath]);
+  assert.equal(styleRead.file.source, "legacy");
+  assert.match(styleRead.file.content, /name: style/);
+}
+
 /* ------------------------------------------------------------ UI 渲染 */
 
 // UI 段之前留一条有效覆盖：导航的「覆盖数」徽标需要有真实数据才测得出来。
@@ -1730,6 +1762,18 @@ fs.writeFileSync(localPath, JSON.stringify({
   // 三种子代理来源都要在 UI 上有可辨识的标签，否则三个 scope 的记忆混在一起分不清。
   for (const label of ["子代理·项目", "子代理·本地", "子代理·全局"]) {
     assert.ok(textOf(centerTree).includes(label), "记忆列表缺少「" + label + "」标签");
+  }
+  // 社区约定的 ~/.claude/memory/ 不是官方加载路径，界面上必须说清，
+  // 否则用户会以为这些偏好已经自动生效了。
+  {
+    const legacyItem = memItems.find((n) => textOf(n).includes("memory/MEMORY.md"));
+    assert.ok(legacyItem, "记忆列表缺少 ~/.claude/memory 下的条目");
+    assert.match(textOf(legacyItem), /全局记忆（非官方）/, "legacy 来源的标签要标明非官方");
+    const tag = byClassAll(legacyItem, "wc-mem-tag")[0];
+    assert.match(String(tag && tag.props.title || ""), /不会.*自动加载/,
+      "标签的提示要说明 Claude Code 不会自动加载它");
+    assert.match(capturedCss, /\.wc-mem-tag-legacy\s*\{[^}]*border:[^}]*dashed/,
+      "legacy 标签要用虚线边框与官方来源区分");
   }
   // 子代理名字要单独露出来（等宽弱化），不能只靠路径里的目录名。
   const agentName = byClassAll(centerTree, "wc-mem-agent").find((n) => textOf(n).includes("reviewer"));
