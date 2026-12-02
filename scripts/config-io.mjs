@@ -1015,6 +1015,32 @@ function listLegacyMemory(push) {
   walk(root, 0);
 }
 
+/**
+ * 扫 `.claude/rules/*.md`。
+ *
+ * 两层的目录位置并不对称，容易搞错：
+ *   项目  <ws>/.claude/rules/
+ *   用户  <config dir>/rules/        ← 注意：不是 <config dir>/.claude/rules
+ *
+ * 官方语义：用户级规则所有项目生效，但**优先级低于项目级**，同名冲突时项目赢。
+ * `root` 决定展示路径相对谁，这样 `~/.claude/rules/x.md` 显示成 `rules/x.md`，
+ * 和工作区里的 `.claude/rules/x.md` 一眼能分开。
+ */
+function listRuleFiles(rulesDir, root, source, push) {
+  let entries = [];
+  try {
+    entries = fs.readdirSync(rulesDir, { withFileTypes: true });
+  } catch {
+    // 没有 rules 目录是常态
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.isFile() && entry.name.endsWith(".md")) {
+      push(source, root, path.join(rulesDir, entry.name));
+    }
+  }
+}
+
 /** 枚举 subagent 记忆目录；每个 agent 一个子目录，只取名字用于展示。 */
 function listAgentMemory(ws) {
   const out = [];
@@ -1061,21 +1087,53 @@ function listAgentMemory(ws) {
 }
 
 /** 从 frontmatter / 一级标题里取展示用的标题与描述。只读文件开头。 */
+/**
+ * 记忆文件的标题 / 描述 / 作用范围。
+ *
+ * `paths` 只对 rules 有意义（官方：`.claude/rules/*.md` 的 frontmatter 支持
+ * 按路径限定生效范围），其余来源读到空数组。它决定这条规则是「全局生效」
+ * 还是「只在某些目录下生效」——界面上要能看出来，否则用户不知道自己写的
+ * 规则为什么在别的目录不生效。
+ */
 function readMemoryMeta(file) {
   const base = path.basename(file, ".md");
   try {
     const head = fs.readFileSync(file, "utf8").slice(0, 8192);
     let description = "";
+    let paths = [];
     const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(head);
     if (fm) {
       const line = /^description:\s*(.+)$/m.exec(fm[1]);
       if (line) description = line[1].trim().replace(/^["']|["']$/g, "");
+      paths = parseFrontmatterPaths(fm[1]);
     }
     const h1 = /^#\s+(.+)$/m.exec(head);
-    return { title: h1 ? h1[1].trim() : base, description };
+    return { title: h1 ? h1[1].trim() : base, description, paths };
   } catch {
-    return { title: base, description: "" };
+    return { title: base, description: "", paths: [] };
   }
+}
+
+/** `paths:` 支持两种写法：行内数组 `[a, b]` 与块状列表（每行 `- a`）。 */
+function parseFrontmatterPaths(block) {
+  const inline = /^paths:\s*\[(.*)\]\s*$/m.exec(block);
+  if (inline) {
+    return inline[1].split(",").map((s) => s.trim().replace(/^["']|["']$/g, "")).filter(Boolean);
+  }
+  // 块状：paths: 之后逐行 `- xxx`，遇到非缩进行就停。
+  const lines = block.split(/\r?\n/);
+  const start = lines.findIndex((l) => /^paths:\s*$/.test(l));
+  if (start < 0) return [];
+  const out = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    const item = /^\s*-\s*(.+)$/.exec(lines[i]);
+    if (item) {
+      out.push(item[1].trim().replace(/^["']|["']$/g, ""));
+      continue;
+    }
+    if (!/^\s*$/.test(lines[i])) break;
+  }
+  return out;
 }
 
 /**
@@ -1124,6 +1182,8 @@ function collectMemory(ws) {
       path: abs,
       title: meta.title,
       description: meta.description,
+      // 只有 rules 会带：空的表示全局生效。
+      paths: meta.paths,
       size: st.size,
       mtime: st.mtimeMs,
       // 仅 subagent 记忆有；界面用它区分「哪个 agent 的记忆」
@@ -1141,17 +1201,11 @@ function collectMemory(ws) {
     if (parent === dir) break;
     dir = parent;
   }
-  // 新版 Claude Code 的项目规则目录，存在就一并列出。
-  const rulesDir = path.join(path.resolve(ws), ".claude", "rules");
-  try {
-    for (const entry of fs.readdirSync(rulesDir, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith(".md")) {
-        push("project", path.resolve(ws), path.join(rulesDir, entry.name));
-      }
-    }
-  } catch {
-    // 没有 rules 目录是常态
-  }
+  // 规则目录（官方：CLAUDE.md 的拆分形式，一个主题一个文件）。
+  // 两层都要扫：项目级压过用户级，冲突时项目赢——只扫项目那层等于把
+  // 「所有项目都生效」的那批规则藏起来了。注意两层的目录位置不对称。
+  listRuleFiles(path.join(path.resolve(ws), ".claude", "rules"), path.resolve(ws), "project", push);
+  listRuleFiles(path.join(CLAUDE_DIR, "rules"), CLAUDE_DIR, "user-rule", push);
 
   push("user", CLAUDE_DIR, path.join(CLAUDE_DIR, "CLAUDE.md"));
 
@@ -1191,6 +1245,7 @@ function collectMemory(ws) {
   }
 
   // 自动记忆里 MEMORY.md 是索引，排最前；其余按修改时间倒序。
+  // user-rule 排在 project 之后：生效时项目规则压过它，展示顺序跟着优先级走。
   const order = {
     auto: 0,
     "agent-project": 1,
@@ -1198,7 +1253,8 @@ function collectMemory(ws) {
     "agent-user": 3,
     legacy: 4,
     project: 5,
-    user: 6,
+    "user-rule": 6,
+    user: 7,
   };
   files.sort((a, b) => {
     if (order[a.source] !== order[b.source]) return order[a.source] - order[b.source];
@@ -1277,6 +1333,8 @@ function readMemory(ws, target) {
       path: file.path,
       title: file.title,
       agent: file.agent,
+      // 只有 rules 会带：详情区据此显示作用范围。
+      paths: file.paths || [],
       size: file.size,
       truncated,
       content,

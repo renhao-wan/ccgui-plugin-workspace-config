@@ -129,6 +129,8 @@ const CSS = `
 .wc-mem-tag-agent-user { background: rgba(79,140,255,.10); opacity: 1; }
 /* 社区约定的全局记忆：用虚边框区分——它不是 Claude Code 自动加载的那套。 */
 .wc-mem-tag-legacy { background: rgba(230,150,40,.12); opacity: 1; border: 1px dashed rgba(230,150,40,.45); }
+/* 用户规则：官方路径，但优先级低于项目规则，用另一种底色区分。 */
+.wc-mem-tag-user-rule { background: rgba(120,140,200,.16); opacity: 1; }
 /* 自动记忆落点被设置改写时露出来：默认推导下不占位，避免每屏都多一行噪音。 */
 .wc-mem-origin { flex: none; font-size: 10.5px; opacity: .55; padding: 0 6px; border-radius: 999px; border: 1px dashed rgba(127,127,127,.4); white-space: nowrap; }
 .wc-mem-origin-bad { color: #c92a2a; border-color: rgba(201,42,42,.5); }
@@ -141,6 +143,8 @@ const CSS = `
 .wc-mem-body-title { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wc-mem-body-meta { margin-left: auto; flex: none; font-size: 11px; opacity: .45; }
 .wc-mem-path { margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 10.5px; opacity: .55; word-break: break-all; user-select: text; }
+/* 规则的 paths 作用范围：紧跟在路径下面，不抢正文的视觉位置。 */
+.wc-mem-scope { margin: 3px 0 0; font-size: 10.5px; opacity: .6; }
 .wc-mem-warn { margin: 0; font-size: 11px; color: #c92a2a; }
 .wc-mem-md { min-width: 0; padding: 14px 16px; border: 1px solid rgba(127,127,127,.14); border-radius: 10px; font-size: 12.5px; line-height: 1.65; user-select: text; }
 .wc-mem-md > :first-child { margin-top: 0; }
@@ -1621,11 +1625,14 @@ export default function activate(ctx) {
     // 社区约定的 ~/.claude/memory/：不是官方加载路径，标签上就要说清。
     legacy: "全局记忆（非官方）",
     project: "项目",
+    // 官方路径，但优先级低于项目规则——标签上要能看出这是「所有项目都生效」的那份。
+    "user-rule": "用户规则",
     user: "个人全局",
   };
   const MEM_SOURCE_TIP = {
     legacy: "~/.claude/memory/ 是社区约定，Claude Code 不会在会话开始时自动加载；"
       + "需要自己在 CLAUDE.md 里写一条规则让它去读，或手动 @ 引入相应文件。",
+    "user-rule": "~/.claude/rules/ 对所有项目生效；同名冲突时项目级 .claude/rules/ 会压过它。",
   };
   // 来源顺序与 config-io 的排序一致；用于说明文案里列举「查了哪几处」。
   const MEM_AUTO_ORIGIN_LABEL = {
@@ -1710,7 +1717,10 @@ export default function activate(ctx) {
         }, MEM_SOURCE_LABEL[f.source] || f.source)
       ),
       h("span", { className: "wc-mem-meta" },
-        f.rel + " · " + formatSize(f.size) + " · " + formatDate(f.mtime))
+        f.rel + " · " + formatSize(f.size) + " · " + formatDate(f.mtime)
+        // rules 的 paths：有值表示只在某些目录生效，空表示全局。不写出来，
+        // 用户会以为自己写的规则在别的目录也该生效。
+        + (f.paths && f.paths.length ? " · 仅限 " + f.paths.join(" / ") : ""))
     );
 
     const body = !current
@@ -1734,6 +1744,10 @@ export default function activate(ctx) {
           ),
           // 路径要能选中复制：用户经常需要拿它去编辑器里改，插件不提供编辑。
           h("p", { className: "wc-mem-path", title: "只读；修改请用编辑器打开此文件" }, current.path),
+          current.paths && current.paths.length
+            ? h("p", { className: "wc-mem-scope", title: "frontmatter 的 paths 限定这条规则只在匹配的目录下生效" },
+                "作用范围：" + current.paths.join(" / "))
+            : null,
           current.truncated
             ? h("p", { className: "wc-mem-warn" }, "文件较大，只显示前 512 KB。")
             : null,

@@ -1009,8 +1009,51 @@ assert.equal(bareMem.autoMemory.valid, true);
   assert.match(styleRead.file.content, /name: style/);
 }
 
-/* ------------------------------------------------------------ UI 渲染 */
+// 规则目录（官方 CLAUDE.md 的拆分形式）：项目级与用户级都要扫，且顺序反映优先级。
+// 两层的目录位置不对称：项目是 <ws>/.claude/rules/，用户是 <config dir>/rules/。
+{
+  const projRules = path.join(ws, ".claude", "rules");
+  const userRules = path.join(claude, "rules");
+  for (const dir of [projRules, userRules]) fs.mkdirSync(dir, { recursive: true });
+  // 项目级：带行内数组形式的 paths
+  fs.writeFileSync(path.join(projRules, "api.md"),
+    "---\ndescription: 接口规范\npaths: [\"src/api/**\", \"tests/api/**\"]\n---\n正文\n");
+  // 用户级：无 paths（全局生效）+ 块状列表形式
+  fs.writeFileSync(path.join(userRules, "style.md"), "---\ndescription: 解释风格\n---\n正文\n");
+  fs.writeFileSync(path.join(userRules, "docs-only.md"),
+    "---\ndescription: 只对文档生效\npaths:\n  - docs/**\n  - \"*.md\"\n---\n正文\n");
+  fs.writeFileSync(path.join(userRules, "notes.txt"), "不是 markdown\n");
 
+  const rulesMem = run(["memory", ws]);
+  const projRule = rulesMem.files.filter((f) => f.source === "project" && f.name === "api.md");
+  const userRule = rulesMem.files.filter((f) => f.source === "user-rule");
+  assert.equal(projRule.length, 1, "项目级 rules 应被列出");
+  assert.equal(userRule.length, 2, "用户级 rules 应被列出，非 .md 不算");
+  // 展示路径：用户级相对 config dir，和工作区里的项目规则一眼分得开。
+  assert.ok(userRule.some((f) => f.rel === "rules/style.md"), "用户规则路径应形如 rules/...");
+  // 项目级 rules 的展示路径仍相对工作区。
+  assert.equal(projRule[0].rel, ".claude/rules/api.md");
+
+  // paths 两种写法都要解析出来；没写 paths 的是全局生效，必须为空数组。
+  assert.deepEqual(projRule[0].paths, ["src/api/**", "tests/api/**"], "行内数组形式应解析");
+  assert.deepEqual(userRule.find((f) => f.name === "docs-only.md").paths, ["docs/**", "*.md"], "块状列表形式应解析");
+  assert.deepEqual(userRule.find((f) => f.name === "style.md").paths, [], "没写 paths 表示全局生效");
+
+  // 用户级规则排在项目级之后：生效时项目赢，展示顺序跟着优先级走。
+  const idxProject = rulesMem.files.findIndex((f) => f.source === "project");
+  const idxUserRule = rulesMem.files.findIndex((f) => f.source === "user-rule");
+  assert.ok(idxProject >= 0 && idxUserRule > idxProject, "用户规则应排在项目规则之后");
+
+  // 白名单同样覆盖用户级规则，且读取结果带回 paths 供详情区展示。
+  const stylePath = userRule.find((f) => f.name === "style.md").path;
+  const read = run(["memoryRead", ws, stylePath]);
+  assert.equal(read.file.source, "user-rule");
+  assert.deepEqual(read.file.paths, [], "详情也要拿到 paths");
+  const docsPath = userRule.find((f) => f.name === "docs-only.md").path;
+  assert.deepEqual(run(["memoryRead", ws, docsPath]).file.paths, ["docs/**", "*.md"]);
+}
+
+/* ------------------------------------------------------------ UI 渲染 */
 // UI 段之前留一条有效覆盖：导航的「覆盖数」徽标需要有真实数据才测得出来。
 // 放在这里而不是 UI 段内部，是因为 Panel 与 Center 共用同一个 store，
 // Center 打开时不会重新扫描，中途改文件不会被看到。
@@ -1774,6 +1817,18 @@ fs.writeFileSync(localPath, JSON.stringify({
       "标签的提示要说明 Claude Code 不会自动加载它");
     assert.match(capturedCss, /\.wc-mem-tag-legacy\s*\{[^}]*border:[^}]*dashed/,
       "legacy 标签要用虚线边框与官方来源区分");
+  }
+  // 用户级规则：标签写「用户规则」并说明优先级，paths 有值时行上要标出作用范围。
+  {
+    const ruleItem = memItems.find((n) => textOf(n).includes("rules/style.md"));
+    assert.ok(ruleItem, "记忆列表缺少 ~/.claude/rules 下的条目");
+    assert.match(textOf(ruleItem), /用户规则/, "用户级 rules 的标签要写「用户规则」");
+    const tag = byClassAll(ruleItem, "wc-mem-tag")[0];
+    assert.match(String(tag && tag.props.title || ""), /项目级.*压过|压过/, "提示要说明项目级会压过它");
+    // 带 paths 的那条：行上要能看出「只在某些目录生效」。
+    const scoped = memItems.find((n) => textOf(n).includes("rules/docs-only.md"));
+    assert.ok(scoped, "记忆列表缺少带 paths 的规则");
+    assert.match(textOf(scoped), /仅限 docs\/\*\*/, "带 paths 的规则要标出作用范围");
   }
   // 子代理名字要单独露出来（等宽弱化），不能只靠路径里的目录名。
   const agentName = byClassAll(centerTree, "wc-mem-agent").find((n) => textOf(n).includes("reviewer"));
